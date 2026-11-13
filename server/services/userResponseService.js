@@ -25,6 +25,13 @@ function buildUserResponse(user, now = new Date()) {
   delete raw.authTokenVersion;
   delete raw.authSessionExpiresAt;
   delete raw.loggedOutAt;
+  delete raw.passwordResetCodeHash;
+  delete raw.passwordResetExpiresAt;
+  delete raw.lastConnectionAt;
+  delete raw.lastConnectivityAlertFor;
+  delete raw.lastConnectivityAlertAt;
+  delete raw.contactTestWindowStartedAt;
+  delete raw.contactTestAttempts;
 
   const effectiveState = getEffectiveDndState(raw, now);
   const rewardCents = getReferralRewardCents(raw.referralStats);

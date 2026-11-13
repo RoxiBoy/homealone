@@ -7,7 +7,6 @@ import { apiFetch } from '../../config/api';
 import { COUNTRY_CODES } from '../../assets/countryCodes';
 import { AppCard } from '../../components/AppCard';
 import { AppEmptyState } from '../../components/AppEmptyState';
-import { AppStatusBadge } from '../../components/AppStatusBadge';
 import { AppSectionHeader } from '../../components/AppSectionHeader';
 import { colors } from '../../theme/colors';
 
@@ -20,10 +19,18 @@ export type EmergencyContact = {
   phone: string;
   email?: string;
   relationship?: string;
-  priority: number;
+  priority?: number;
 };
 
-const EmergencyContactsTab: React.FC = () => {
+type EmergencyContactsTabProps = {
+  onOnboardingProceed?: () => void;
+  onOnboardingDelete?: () => void;
+};
+
+const EmergencyContactsTab: React.FC<EmergencyContactsTabProps> = ({
+  onOnboardingProceed,
+  onOnboardingDelete,
+}) => {
   const { token } = useAuth();
   const [contacts, setContacts] = useState<EmergencyContact[]>([]);
   const [loading, setLoading] = useState(false);
@@ -38,7 +45,6 @@ const EmergencyContactsTab: React.FC = () => {
     phone: '',
     email: '',
     relationship: '',
-    priority: 1,
   });
 
   const filteredCountryCodes = useMemo(() => {
@@ -90,10 +96,8 @@ const EmergencyContactsTab: React.FC = () => {
   }, [token]);
 
   const startNewContact = () => {
-    const usedPriorities = new Set(contacts.map(c => c.priority));
-    const nextPriority = [1, 2, 3].find(p => !usedPriorities.has(p)) ?? 3;
     setEditingId(undefined);
-    setForm({ name: '', countryCode: '+1', phone: '', email: '', relationship: '', priority: nextPriority });
+    setForm({ name: '', countryCode: '+1', phone: '', email: '', relationship: '' });
   };
 
   const startEditContact = (contact: EmergencyContact) => {
@@ -104,7 +108,6 @@ const EmergencyContactsTab: React.FC = () => {
       phone: contact.phone,
       email: contact.email || '',
       relationship: contact.relationship || '',
-      priority: contact.priority,
     });
   };
 
@@ -120,8 +123,13 @@ const EmergencyContactsTab: React.FC = () => {
       return;
     }
 
-    if (!form.name.trim() || !form.phone.trim()) {
-      Alert.alert('Validation', 'Name and phone are required for an emergency contact.');
+    if (!form.name.trim() || !form.phone.trim() || !form.email.trim()) {
+      Alert.alert('Validation', 'Name, phone, and email are required for an emergency contact.');
+      return;
+    }
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim())) {
+      Alert.alert('Validation', 'Enter a valid email address for the emergency contact.');
       return;
     }
 
@@ -140,17 +148,17 @@ const EmergencyContactsTab: React.FC = () => {
         phone: form.phone.trim(),
         email: form.email.trim() || undefined,
         relationship: form.relationship.trim() || undefined,
-        priority: form.priority,
       };
 
+      let savedContact: EmergencyContact;
       if (editingId) {
-        await apiFetch<EmergencyContact>(`/friends/${editingId}`, {
+        savedContact = await apiFetch<EmergencyContact>(`/friends/${editingId}`, {
           method: 'PUT',
           token,
           body: JSON.stringify(payload),
         });
       } else {
-        await apiFetch<EmergencyContact>('/friends', {
+        savedContact = await apiFetch<EmergencyContact>('/friends', {
           method: 'POST',
           token,
           body: JSON.stringify(payload),
@@ -165,9 +173,70 @@ const EmergencyContactsTab: React.FC = () => {
       setContacts(sorted);
       await AsyncStorage.setItem(EMERGENCY_CONTACTS_KEY, JSON.stringify(sorted));
 
-      Alert.alert('Success', 'Emergency contact saved successfully.');
+      const savedId = savedContact._id || editingId;
+      let channels: { sms: any; call: any; email: any } = {
+        sms: { ok: false, reason: 'request-failed' },
+        call: { ok: false, reason: 'request-failed' },
+        email: { ok: false, reason: 'request-failed' },
+      };
+      let testError: string | null = null;
+      if (savedId) {
+        try {
+          const result = await apiFetch<{
+            channels: { sms: any; call: any; email: any };
+          }>(`/friends/${savedId}/test`, {
+            method: 'POST',
+            token,
+          });
+          channels = result.channels;
+        } catch (testFailure: any) {
+          testError = testFailure?.message || 'The test requests could not be started.';
+        }
+      }
+
       setEditingId(undefined);
       startNewContact();
+
+      const channelStatus = (label: string, result: any) =>
+        `${label}: ${result?.ok ? 'sent' : (result?.reason || 'failed').replace(/-/g, ' ')}`;
+      const testSummary = [
+        channelStatus('SMS', channels.sms),
+        channelStatus('Call', channels.call),
+        channelStatus('Email', channels.email),
+      ].join('\n');
+      const title = Object.values(channels).some(result => result?.ok)
+        ? 'Test messages sent'
+        : 'Test messages could not be sent';
+      const message = [
+        testError ? `Test request: ${testError}` : testSummary,
+        'Please confirm that your emergency contact received and agreed, then proceed or delete this contact.',
+      ].join('\n\n');
+
+      Alert.alert(title, message, [
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: () => {
+            if (!savedId) return;
+            apiFetch(`/friends/${savedId}`, { method: 'DELETE', token })
+              .then(async () => {
+                const remaining = await apiFetch<EmergencyContact[]>('/friends', { method: 'GET', token });
+                const nextContacts = [...remaining].sort((a, b) => (a.priority ?? 3) - (b.priority ?? 3));
+                setContacts(nextContacts);
+                await AsyncStorage.setItem(EMERGENCY_CONTACTS_KEY, JSON.stringify(nextContacts));
+                startNewContact();
+                onOnboardingDelete?.();
+              })
+              .catch((deleteFailure: any) => {
+                Alert.alert('Could not delete contact', deleteFailure?.message || 'Please try again.');
+              });
+          },
+        },
+        {
+          text: 'Proceed',
+          onPress: () => onOnboardingProceed?.(),
+        },
+      ]);
     } catch (e: any) {
       console.warn('[EmergencyContactsTab] Failed to save', e);
       setError(e?.message || 'Failed to save emergency contact');
@@ -218,7 +287,7 @@ const EmergencyContactsTab: React.FC = () => {
                 />
               ) : (
                 contacts.map(contact => (
-                  <AppCard key={contact._id || contact.priority} accent="info">
+                  <AppCard key={contact._id || contact.phone} accent="info">
                     <XStack alignItems="center" space={12}>
                       <View
                         width={44}
@@ -249,9 +318,6 @@ const EmergencyContactsTab: React.FC = () => {
                             {contact.relationship}
                           </Text>
                         ) : null}
-                        <XStack marginTop={2}>
-                          <AppStatusBadge variant="info" label={`Priority ${contact.priority}`} />
-                        </XStack>
                       </YStack>
                       <Button
                         size="$2"
@@ -344,24 +410,27 @@ const EmergencyContactsTab: React.FC = () => {
 
                 <View>
                   <Text fontSize={13} color={colors.text.secondary} marginBottom={4}>
-                    Email (optional)
+                    Email *
                   </Text>
-                  <Input
-                    value={form.email}
-                    onChangeText={text => updateFormField('email', text)}
-                    placeholder="Email address"
-                    autoCapitalize="none"
-                    keyboardType="email-address"
-                    color={colors.text.primary}
-                    placeholderTextColor={colors.text.tertiary}
-                    height={48}
-                    borderRadius={10}
-                    fontSize={15}
-                    borderWidth={1}
-                    borderColor={colors.border}
-                    paddingHorizontal={14}
-                    backgroundColor={colors.bg.base}
-                  />
+                    <Input
+                      value={form.email}
+                      onChangeText={text => updateFormField('email', text)}
+                      placeholder="Email address"
+                      autoCapitalize="none"
+                      keyboardType="email-address"
+                      color={colors.text.primary}
+                      placeholderTextColor={colors.text.tertiary}
+                      height={48}
+                      borderRadius={10}
+                      fontSize={15}
+                      borderWidth={1}
+                      borderColor={colors.border}
+                      paddingHorizontal={14}
+                      backgroundColor={colors.bg.base}
+                    />
+                  <Text fontSize={12} color={colors.text.tertiary} marginTop={4}>
+                    Contact verification is limited to three attempts per 24 hours.
+                  </Text>
                 </View>
 
                 <View>
@@ -384,34 +453,6 @@ const EmergencyContactsTab: React.FC = () => {
                   />
                 </View>
 
-                <View>
-                  <Text fontSize={13} color={colors.text.secondary} marginBottom={4}>
-                    Priority (1 = first to contact)
-                  </Text>
-                  <XStack space={8}>
-                    {[1, 2, 3].map(p => (
-                      <Button
-                        key={p}
-                        flex={1}
-                        height={44}
-                        borderRadius={10}
-                        backgroundColor={form.priority === p ? colors.primary.base : colors.bg.base}
-                        borderWidth={1}
-                        borderColor={form.priority === p ? colors.primary.base : colors.border}
-                        onPress={() => updateFormField('priority', p)}
-                      >
-                        <Text
-                          fontSize={17}
-                          fontWeight="600"
-                          color={form.priority === p ? '#FFFFFF' : colors.text.primary}
-                        >
-                          {p}
-                        </Text>
-                      </Button>
-                    ))}
-                  </XStack>
-                </View>
-
                 {error ? (
                   <View backgroundColor="#F5EDE0" borderRadius={10} padding={12} borderWidth={1} borderColor="#E8DCC8">
                     <Text fontSize={13} color={colors.accent.warning}>
@@ -420,36 +461,20 @@ const EmergencyContactsTab: React.FC = () => {
                   </View>
                 ) : null}
 
-                <XStack marginTop={8} space={12}>
-                  <Button
-                    flex={1}
-                    height={48}
-                    borderRadius={12}
-                    backgroundColor="transparent"
-                    borderWidth={1}
-                    borderColor={colors.border}
-                    disabled={saving}
-                    onPress={startNewContact}
-                  >
-                    <Text fontSize={15} fontWeight="600" color={colors.text.primary}>
-                      New
-                    </Text>
-                  </Button>
-                  <Button
-                    flex={1}
-                    height={48}
-                    borderRadius={12}
-                    backgroundColor={colors.primary.base}
-                    borderWidth={0}
-                    onPress={handleSave}
-                    disabled={saving}
-                    opacity={saving ? 0.6 : 1}
-                  >
-                    <Text fontSize={15} fontWeight="600" color="#FFFFFF">
-                      {saving ? 'Saving\u2026' : 'Save'}
-                    </Text>
-                  </Button>
-                </XStack>
+                <Button
+                  marginTop={8}
+                  height={48}
+                  borderRadius={12}
+                  backgroundColor={colors.primary.base}
+                  borderWidth={0}
+                  onPress={handleSave}
+                  disabled={saving}
+                  opacity={saving ? 0.6 : 1}
+                >
+                  <Text fontSize={15} fontWeight="600" color="#FFFFFF">
+                    {saving ? 'Saving and sending test…' : 'Save and send test'}
+                  </Text>
+                </Button>
               </YStack>
             </AppCard>
           </>

@@ -30,6 +30,7 @@ export type DashboardSettings = {
   dnd: boolean;
   effectiveDnd: boolean;
   dndReason: 'manual' | 'sleep' | null;
+  dndUntil?: string | null;
 };
 
 export type DashboardStats = {

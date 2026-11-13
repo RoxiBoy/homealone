@@ -116,10 +116,81 @@ const sendEmail = async (senderName, receiverName, receiverEmail) => {
 
 }
 
-
-module.exports = {
-    sendEmail
+function escapeHtml(value) {
+    return String(value || '').replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;',
+    }[character]));
 }
 
+async function sendBrevoEmail({ receiverName, receiverEmail, subject, text }) {
+    if (!process.env.BREVO_API_KEY) {
+        return { ok: false, reason: 'brevo-not-configured' };
+    }
+
+    try {
+        const response = await fetch('https://api.brevo.com/v3/smtp/email', {
+            method: 'POST',
+            headers: {
+                accept: 'application/json',
+                'content-type': 'application/json',
+                'api-key': process.env.BREVO_API_KEY,
+            },
+            body: JSON.stringify({
+                sender: { name: 'HomeAlone', email: 'saurab.developer@gmail.com' },
+                to: [{ name: receiverName || '', email: receiverEmail }],
+                subject,
+                textContent: text,
+                htmlContent: `<p>${escapeHtml(text).replace(/\n/g, '<br />')}</p>`,
+            }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            return { ok: false, reason: 'brevo-error', status: response.status, data };
+        }
+        return { ok: true, data };
+    } catch (error) {
+        console.error('[brevoEmailService] Error sending transactional email', error);
+        return { ok: false, reason: 'send-error', error: error?.message || String(error) };
+    }
+}
+
+async function sendPasswordResetCode(receiverName, receiverEmail, code) {
+    return sendBrevoEmail({
+        receiverName,
+        receiverEmail,
+        subject: 'Your HomeAlone password reset code',
+        text: `Your HomeAlone password reset code is ${code}. It expires in 15 minutes. If you did not request this, you can ignore this email.`,
+    });
+}
+
+async function sendEmergencyContactTestEmail(userName, receiverName, receiverEmail) {
+    return sendBrevoEmail({
+        receiverName,
+        receiverEmail,
+        subject: `HomeAlone emergency contact test for ${userName}`,
+        text: `You have been nominated to be the HomeAlone Emergency Contact of ${userName}. Please confirm with ${userName} now that you understand that HomeAlone may call, SMS and email you when HomeAlone has detected unusual inactivity, and that you will attempt to follow the instructions provided at the time. If you do not agree to be the Emergency Contact for ${userName} please contact ${userName} and ask them to remove you from their HomeAlone App.`,
+    });
+}
+
+async function sendConnectivityAlertEmail(userName, receiverName, receiverEmail) {
+    return sendBrevoEmail({
+        receiverName,
+        receiverEmail,
+        subject: `HomeAlone has not connected for ${userName}`,
+        text: `HomeAlone has not received a connection from ${userName}'s app for 24 hours. Please contact ${userName} and ask them to open HomeAlone and confirm that monitoring is running.`,
+    });
+}
+
+
+module.exports = {
+    sendEmail,
+    sendPasswordResetCode,
+    sendEmergencyContactTestEmail,
+    sendConnectivityAlertEmail,
+}
 
 

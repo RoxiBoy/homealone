@@ -5,9 +5,12 @@ const CheckInSession = require('../models/CheckInSession');
 const {
   armCheckInWindowRespectingSleep,
   getIntervalMs,
-  getHardDeadlineMs,
 } = require('../services/checkInWindowService');
-const { getEffectiveDndState, resolveTimezone } = require('../services/sleepWindowService');
+const {
+  getEffectiveDndState,
+  resolveTimezone,
+  getNextLocalHourDate,
+} = require('../services/sleepWindowService');
 const { buildUserResponse } = require('../services/userResponseService');
 const { getUserDashboardStats } = require('../services/statsService');
 const {
@@ -19,6 +22,11 @@ const {
   clearCheckInSchedule,
   hasActiveSubscription,
 } = require('../services/subscriptionAccessService');
+const { normalizeSource } = require('../config/activityPolicy');
+const {
+  evaluateActivityEvent,
+  normalizeActivityTimestamp,
+} = require('../services/activityPolicyService');
 
 // Get user profile
 exports.getProfile = async (req, res) => {
@@ -136,6 +144,38 @@ exports.updateProfile = async (req, res) => {
   }
 };
 
+exports.updateOnboarding = async (req, res) => {
+  try {
+    const user = await User.findById(req.userId).select('-password');
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    if (user.onboardingComplete === true) {
+      return res.status(200).json(buildUserResponse(user));
+    }
+
+    if (req.body?.complete === true) {
+      user.onboardingComplete = true;
+      user.onboardingStep = 13;
+    } else {
+      const step = Number(req.body?.step);
+      if (!Number.isInteger(step) || step < 4 || step > 13) {
+        return res.status(400).json({ message: 'Onboarding step must be between 4 and 13' });
+      }
+      user.onboardingStep = step;
+    }
+
+    await user.save();
+    return res.status(200).json(buildUserResponse(user));
+  } catch (error) {
+    return res.status(500).json({
+      message: 'Error updating onboarding progress',
+      error: error.message,
+    });
+  }
+};
+
 // Register or update the user's device FCM token
 exports.updateDeviceToken = async (req, res) => {
   try {
@@ -229,14 +269,18 @@ exports.updateSettings = async (req, res) => {
       return res.status(404).json({ message: 'User not found' });
     }
 
+    const wasDndEnabled = user.dnd === true;
+    const sleepConfigurationChanged =
+      (typeof sleepTimerEnabled === 'boolean' && sleepTimerEnabled !== user.sleepTimerEnabled) ||
+      (Number.isInteger(sleepStartHour) && sleepStartHour !== user.sleepStartHour) ||
+      (Number.isInteger(sleepEndHour) && sleepEndHour !== user.sleepEndHour) ||
+      (typeof sleepTimezone === 'string' && resolveTimezone(sleepTimezone) !== user.sleepTimezone);
+
     if (typeof checkInIntervalHours === 'number') {
       user.checkInIntervalHours = checkInIntervalHours;
     }
     if (typeof emergencyCountdownMinutes === 'number') {
       user.emergencyCountdownMinutes = emergencyCountdownMinutes;
-    }
-    if (typeof dnd === 'boolean') {
-      user.dnd = dnd;
     }
     if (typeof sleepTimerEnabled === 'boolean') {
       user.sleepTimerEnabled = sleepTimerEnabled;
@@ -249,6 +293,24 @@ exports.updateSettings = async (req, res) => {
     }
     if (typeof sleepTimezone === 'string') {
       user.sleepTimezone = resolveTimezone(sleepTimezone);
+    }
+    if (typeof dnd === 'boolean') {
+      user.dnd = dnd;
+      if (!dnd) {
+        user.dndUntil = null;
+      } else if (!wasDndEnabled || !user.dndUntil || sleepConfigurationChanged) {
+        user.dndUntil = getNextLocalHourDate(
+          new Date(),
+          user.sleepTimezone,
+          user.sleepTimerEnabled === true ? user.sleepEndHour : 7,
+        );
+      }
+    } else if (user.dnd === true && sleepConfigurationChanged) {
+      user.dndUntil = getNextLocalHourDate(
+        new Date(),
+        user.sleepTimezone,
+        user.sleepTimerEnabled === true ? user.sleepEndHour : 7,
+      );
     }
 
     // If the user is not in an emergency, schedule (or disable) the next check-in.
@@ -304,6 +366,7 @@ exports.updateActivity = async (req, res) => {
     const now = new Date();
     user.isActive = isActive;
     user.lastActiveAt = now;
+    user.lastConnectionAt = now;
 
     await user.save();
 
@@ -324,6 +387,46 @@ exports.updateActivity = async (req, res) => {
   }
 };
 
+function buildActivityResetResponse({
+  ok,
+  ignored = false,
+  reason = null,
+  decision,
+  requestId,
+  eventId = null,
+  user = null,
+  session = null,
+  reconcile = false,
+  serverTime = new Date(),
+}) {
+  return {
+    ok,
+    ignored,
+    reason,
+    decision,
+    requestId,
+    eventId: eventId || null,
+    serverTime: serverTime.toISOString(),
+    nextCheckInAt: user?.nextCheckInAt || null,
+    hardDeadlineAt: user?.checkInHardDeadlineAt || null,
+    reconcile: reconcile === true,
+    session,
+  };
+}
+
+function buildSessionSummary(session) {
+  if (!session) {
+    return null;
+  }
+
+  return {
+    id: session._id ? session._id.toString() : null,
+    status: session.status,
+    resolutionReason: session.resolutionReason || null,
+    resolvedAt: session.resolvedAt || null,
+  };
+}
+
 // Reset/snooze the active check-in window when recent device usage is detected.
 // Backend remains source-of-truth and enforces a hard deadline cap.
 exports.resetCheckInWindow = async (req, res) => {
@@ -334,15 +437,77 @@ exports.resetCheckInWindow = async (req, res) => {
   const logPrefix = `[userController.resetCheckInWindow][${requestId}]`;
 
   try {
-    const { packageName, totalTimeInForeground, polledAt, forceActive, source } = req.body || {};
+    const {
+      packageName,
+      totalTimeInForeground,
+      polledAt,
+      forceActive,
+      source,
+      trigger,
+      activityAt,
+      eventId,
+      clientStateVersion,
+    } = req.body || {};
     const now = new Date();
+    const normalized = normalizeActivityTimestamp(activityAt, now);
+    const normalizedSource = normalizeSource(source, {
+      forceActive: forceActive === true,
+      hasTimestamp: activityAt != null && activityAt !== '',
+    });
+
     console.log(
-      `${logPrefix} start userId=${req.userId} source=${source || 'unknown'} packageName=${
-        packageName || 'unknown'
-      } forceActive=${Boolean(forceActive)} now=${now.toISOString()} totalTimeInForeground=${
+      `${logPrefix} start userId=${req.userId} source=${normalizedSource} trigger=${
+        trigger || 'unknown'
+      } packageName=${packageName || 'unknown'} forceActive=${Boolean(
+        forceActive,
+      )} now=${now.toISOString()} activityAt=${
+        normalized.activityAt ? normalized.activityAt.toISOString() : 'n/a'
+      } eventId=${eventId || 'n/a'} polledAt=${
+        typeof polledAt === 'number' ? new Date(polledAt).toISOString() : 'n/a'
+      } totalTimeInForeground=${
         typeof totalTimeInForeground === 'number' ? totalTimeInForeground : 'n/a'
-      } polledAt=${typeof polledAt === 'number' ? new Date(polledAt).toISOString() : 'n/a'}`,
+      }`,
     );
+
+    if (normalized.invalid) {
+      console.log(`${logPrefix} ignore reason=invalid-timestamp rawActivityAt=${activityAt}`);
+      return res.status(200).json(
+        buildActivityResetResponse({
+          ok: false,
+          ignored: true,
+          reason: 'invalid-timestamp',
+          decision: 'invalid_timestamp',
+          requestId,
+          eventId,
+          serverTime: now,
+        }),
+      );
+    }
+
+    if (normalized.future) {
+      console.log(
+        `${logPrefix} ignore reason=future-timestamp activityAt=${normalized.activityAt.toISOString()} skewMs=${
+          normalized.activityAt.getTime() - now.getTime()
+        }`,
+      );
+      return res.status(200).json(
+        buildActivityResetResponse({
+          ok: false,
+          ignored: true,
+          reason: 'future-timestamp',
+          decision: 'future_timestamp',
+          requestId,
+          eventId,
+          serverTime: now,
+        }),
+      );
+    }
+
+    if (normalized.usedFallback) {
+      console.warn(
+        `${logPrefix} activityAt missing; using server time (legacy client, source=${normalizedSource})`,
+      );
+    }
 
     const user = await User.findById(req.userId).select('-password');
     if (!user) {
@@ -360,28 +525,52 @@ exports.resetCheckInWindow = async (req, res) => {
 
     if (effectiveState.effectiveDnd === true) {
       console.log(`${logPrefix} ignore reason=${effectiveState.dndReason || 'dnd-enabled'}`);
-      return res
-        .status(200)
-        .json({ ok: false, ignored: true, reason: effectiveState.dndReason || 'dnd-enabled', requestId });
+      return res.status(200).json(
+        buildActivityResetResponse({
+          ok: false,
+          ignored: true,
+          reason: effectiveState.dndReason || 'dnd-enabled',
+          decision: 'dnd',
+          requestId,
+          eventId,
+          user,
+          serverTime: now,
+        }),
+      );
     }
 
     if (!hasActiveSubscription(user, now)) {
       clearCheckInSchedule(user);
       await user.save();
       console.log(`${logPrefix} ignore reason=subscription-required`);
-      return res.status(200).json({
-        ok: false,
-        ignored: true,
-        reason: 'subscription-required',
-        requestId,
-      });
+      return res.status(200).json(
+        buildActivityResetResponse({
+          ok: false,
+          ignored: true,
+          reason: 'subscription-required',
+          decision: 'subscription_required',
+          requestId,
+          eventId,
+          user,
+          serverTime: now,
+        }),
+      );
     }
 
     if (user.checkInStatus === 'emergency') {
       console.log(`${logPrefix} ignore reason=user-in-emergency`);
-      return res
-        .status(200)
-        .json({ ok: false, ignored: true, reason: 'user-in-emergency', requestId });
+      return res.status(200).json(
+        buildActivityResetResponse({
+          ok: false,
+          ignored: true,
+          reason: 'user-in-emergency',
+          decision: 'user_in_emergency',
+          requestId,
+          eventId,
+          user,
+          serverTime: now,
+        }),
+      );
     }
 
     const intervalMs = getIntervalMs(user.checkInIntervalHours);
@@ -395,64 +584,367 @@ exports.resetCheckInWindow = async (req, res) => {
       `${logPrefix} interval computed intervalMs=${intervalMs} checkInIntervalHours=${user.checkInIntervalHours}`,
     );
 
-    // Liveness guard: reject stale requests where lastActiveAt is too old,
-    // independent of client-supplied timestamps.
-    const LIVENESS_THRESHOLD_MS = 40 * 60 * 1000; // 40 minutes
-    if (!forceActive && user.lastActiveAt) {
-      const idleMs = now.getTime() - user.lastActiveAt.getTime();
-      if (idleMs > LIVENESS_THRESHOLD_MS) {
-        console.log(
-          `${logPrefix} ignore reason=stale-request idleMs=${idleMs} thresholdMs=${LIVENESS_THRESHOLD_MS}`,
-        );
-        return res
-          .status(200)
-          .json({ ok: false, ignored: true, reason: 'stale-request', requestId });
-      }
-    }
-
-    const pending = await CheckInSession.findOne({
+    const latestSession = await CheckInSession.findOne({
       user: req.userId,
-      status: 'pending',
     })
       .sort({ createdAt: -1 })
       .exec();
 
-    if (pending) {
+    // If escalation won the race but the follow-up user save failed, the
+    // user document can still say "pending" while the session is already
+    // "emergency". Activity must never pull that user back to "ok".
+    if (latestSession && latestSession.status === 'emergency') {
       console.log(
-        `${logPrefix} ignore reason=pending-checkin-active sessionId=${pending._id.toString()} responseDeadline=${pending.responseDeadline.toISOString()}`,
+        `${logPrefix} ignore reason=already-escalated sessionId=${latestSession._id.toString()}`,
       );
-      return res.status(200).json({
-        ok: false,
-        ignored: true,
-        reason: 'pending-checkin-active',
-        requestId,
-      });
+      return res.status(200).json(
+        buildActivityResetResponse({
+          ok: false,
+          ignored: true,
+          reason: 'already-escalated',
+          decision: 'already_escalated',
+          requestId,
+          eventId,
+          user,
+          session: buildSessionSummary(latestSession),
+          serverTime: now,
+        }),
+      );
     }
 
-    const previousNextCheckInAt = user.nextCheckInAt ? new Date(user.nextCheckInAt) : null;
-    const proposedNextCheckInAt = new Date(now.getTime() + intervalMs);
+    const pending =
+      latestSession && latestSession.status === 'pending' ? latestSession : null;
 
-    user.nextCheckInAt = proposedNextCheckInAt;
-    user.checkInHardDeadlineAt = new Date(proposedNextCheckInAt.getTime() + getHardDeadlineMs());
-    // Keep isActive/lastActiveAt fresh so the scheduler knows the user is
-    // actively using the app and won't create unnecessary check-in sessions.
-    user.isActive = true;
-    user.lastActiveAt = now;
-    await user.save();
+    const evaluation = evaluateActivityEvent({
+      user,
+      pendingSession: pending,
+      activityAt: normalized.activityAt,
+      eventId,
+      source: normalizedSource,
+      now,
+      intervalMs,
+    });
+
     console.log(
-      `${logPrefix} success nextCheckInAtUpdated from=${
-        previousNextCheckInAt ? previousNextCheckInAt.toISOString() : 'null'
-      } to=${user.nextCheckInAt.toISOString()} hardDeadlineAt=${
-        user.checkInHardDeadlineAt ? user.checkInHardDeadlineAt.toISOString() : 'null'
+      `${logPrefix} evaluation decision=${evaluation.decision} activityAt=${evaluation.activityAt.toISOString()} pendingSessionId=${
+        pending ? pending._id.toString() : 'none'
       }`,
     );
 
-    return res.status(200).json({
-      ok: true,
-      nextCheckInAt: user.nextCheckInAt,
-      hardDeadlineAt: user.checkInHardDeadlineAt,
-      requestId,
-    });
+    // Only clients that understand the additive state/resolution response may
+    // cause a pending session to be resolved by activity. This keeps older
+    // app builds on their previous behavior during a staged rollout.
+    if (
+      evaluation.decision === 'resolved_pending_activity' &&
+      (!Number.isFinite(Number(clientStateVersion)) || Number(clientStateVersion) < 2)
+    ) {
+      return res.status(200).json(
+        buildActivityResetResponse({
+          ok: false,
+          ignored: true,
+          reason: 'client-state-upgrade-required',
+          decision: 'client_state_upgrade_required',
+          requestId,
+          eventId,
+          user,
+          session: buildSessionSummary(pending),
+          serverTime: now,
+        }),
+      );
+    }
+
+    if (evaluation.decision !== 'postponed' && evaluation.decision !== 'resolved_pending_activity') {
+      const reasonByDecision = {
+        stale: 'stale-activity',
+        duplicate: 'duplicate-activity',
+        out_of_order: 'out-of-order-activity',
+        pending_checkin_active: 'pending-checkin-active',
+        invalid_timestamp: 'invalid-timestamp',
+      };
+
+      return res.status(200).json(
+        buildActivityResetResponse({
+          ok: false,
+          ignored: true,
+          reason: reasonByDecision[evaluation.decision] || evaluation.decision,
+          decision: evaluation.decision,
+          requestId,
+          eventId,
+          user,
+          serverTime: now,
+        }),
+      );
+    }
+
+    if (evaluation.decision === 'resolved_pending_activity') {
+      // Competing conditional transition: escalation uses the same
+      // `status: 'pending'` shape, so only one of them can win.
+      const resolved = await CheckInSession.findOneAndUpdate(
+        { _id: pending._id, user: req.userId, status: 'pending' },
+        {
+          $set: {
+            status: 'ok',
+            resolutionReason: 'activity',
+            resolvedAt: now,
+            activityAt: normalized.activityAt,
+            activitySource: normalizedSource,
+          },
+        },
+        { new: true },
+      ).exec();
+
+      if (!resolved) {
+        const latest = await CheckInSession.findById(pending._id).exec();
+        if (latest && latest.status === 'emergency') {
+          console.log(
+            `${logPrefix} ignore reason=already-escalated sessionId=${pending._id.toString()}`,
+          );
+          return res.status(200).json(
+            buildActivityResetResponse({
+              ok: false,
+              ignored: true,
+              reason: 'already-escalated',
+              decision: 'already_escalated',
+              requestId,
+              eventId,
+              user,
+              session: buildSessionSummary(latest),
+              serverTime: now,
+            }),
+          );
+        }
+
+        console.log(
+          `${logPrefix} ignore reason=pending-checkin-active sessionId=${pending._id.toString()} currentStatus=${
+            latest ? latest.status : 'missing'
+          }`,
+        );
+        return res.status(200).json(
+          buildActivityResetResponse({
+            ok: false,
+            ignored: true,
+            reason: 'pending-checkin-active',
+            decision: 'pending_checkin_active',
+            requestId,
+            eventId,
+            user,
+            session: buildSessionSummary(latest || pending),
+            serverTime: now,
+          }),
+        );
+      }
+
+      user.checkInStatus = 'ok';
+      user.lastCheckIn = now;
+      user.lastActivityEventAt = normalized.activityAt;
+      user.lastActivityEventId = eventId || null;
+      user.isActive = true;
+      user.lastActiveAt = now;
+      user.lastConnectionAt = now;
+
+      let reconcile = false;
+      try {
+        if (hasActiveSubscription(user, now)) {
+          armCheckInWindowRespectingSleep(user, new Date(normalized.activityAt));
+        } else {
+          clearCheckInSchedule(user);
+        }
+        await user.save();
+      } catch (saveError) {
+        // The session transition is final. The scheduler reconciliation pass
+        // repairs the user document within the next tick.
+        reconcile = true;
+        console.error(
+          `${logPrefix} user-save-failed after pending resolution sessionId=${resolved._id.toString()}`,
+          saveError,
+        );
+      }
+
+      console.log(
+        `${logPrefix} success decision=resolved_pending_activity sessionId=${resolved._id.toString()} nextCheckInAt=${
+          user.nextCheckInAt ? user.nextCheckInAt.toISOString() : 'null'
+        } hardDeadlineAt=${
+          user.checkInHardDeadlineAt ? user.checkInHardDeadlineAt.toISOString() : 'null'
+        } reconcile=${reconcile}`,
+      );
+
+      return res.status(200).json(
+        buildActivityResetResponse({
+          ok: true,
+          decision: 'resolved_pending_activity',
+          requestId,
+          eventId,
+          user,
+          session: buildSessionSummary(resolved),
+          reconcile,
+          serverTime: now,
+        }),
+      );
+    }
+
+    const previousNextCheckInAt = user.nextCheckInAt ? new Date(user.nextCheckInAt) : null;
+    const schedule = armCheckInWindowRespectingSleep(
+      user,
+      new Date(normalized.activityAt),
+    );
+    if (!schedule) {
+      return res.status(400).json({ message: 'Invalid check-in interval', requestId });
+    }
+
+    // The scheduler claims a due user by changing checkInStatus to pending.
+    // This conditional update makes activity and scheduler claims mutually
+    // exclusive. It also prevents concurrent, older activity from replacing a
+    // newer accepted event.
+    const activityUpdateFilter = {
+      _id: req.userId,
+      checkInStatus: { $nin: ['pending', 'emergency'] },
+      dnd: { $ne: true },
+      checkInIntervalHours: user.checkInIntervalHours,
+      $or: [
+        { lastActivityEventAt: null },
+        { lastActivityEventAt: { $exists: false } },
+        { lastActivityEventAt: { $lt: normalized.activityAt } },
+      ],
+    };
+    if (eventId) {
+      activityUpdateFilter.lastActivityEventId = { $ne: eventId };
+    }
+
+    const updatedUser = await User.findOneAndUpdate(
+      activityUpdateFilter,
+      {
+        $set: {
+          nextCheckInAt: schedule.nextCheckInAt,
+          checkInHardDeadlineAt: schedule.checkInHardDeadlineAt,
+          isActive: true,
+          lastActiveAt: now,
+          lastConnectionAt: now,
+          lastActivityEventAt: normalized.activityAt,
+          lastActivityEventId: eventId || null,
+        },
+      },
+      { new: true },
+    ).exec();
+
+    if (!updatedUser) {
+      const [latestUser, latestSession] = await Promise.all([
+        User.findById(req.userId).select('-password').exec(),
+        CheckInSession.findOne({ user: req.userId }).sort({ createdAt: -1 }).exec(),
+      ]);
+
+      if (!latestUser) {
+        return res.status(404).json({ message: 'User not found', requestId });
+      }
+
+      if (latestSession?.status === 'emergency' || latestUser?.checkInStatus === 'emergency') {
+        return res.status(200).json(
+          buildActivityResetResponse({
+            ok: false,
+            ignored: true,
+            reason: 'already-escalated',
+            decision: 'already_escalated',
+            requestId,
+            eventId,
+            user: latestUser,
+            session: buildSessionSummary(latestSession),
+            serverTime: now,
+          }),
+        );
+      }
+
+      if (latestUser && getEffectiveDndState(latestUser, now).effectiveDnd) {
+        return res.status(200).json(
+          buildActivityResetResponse({
+            ok: false,
+            ignored: true,
+            reason: 'dnd',
+            decision: 'dnd',
+            requestId,
+            eventId,
+            user: latestUser,
+            serverTime: now,
+          }),
+        );
+      }
+
+      // The scheduler may have claimed the user milliseconds before inserting
+      // its CheckInSession. Keep the event in the worker outbox so a later run
+      // can resolve the session instead of losing the activity evidence.
+      if (
+        latestUser?.checkInStatus === 'pending' ||
+        latestSession?.status === 'pending'
+      ) {
+        return res.status(200).json(
+          buildActivityResetResponse({
+            ok: false,
+            ignored: true,
+            reason: 'pending-session-initializing',
+            decision: 'pending_session_initializing',
+            requestId,
+            eventId,
+            user: latestUser,
+            session: buildSessionSummary(latestSession),
+            serverTime: now,
+          }),
+        );
+      }
+
+      const latestEvaluation = evaluateActivityEvent({
+        user: latestUser,
+        pendingSession: null,
+        activityAt: normalized.activityAt,
+        eventId,
+        source: normalizedSource,
+        now,
+        intervalMs: getIntervalMs(latestUser?.checkInIntervalHours),
+      });
+      if (['duplicate', 'out_of_order', 'stale'].includes(latestEvaluation.decision)) {
+        return res.status(200).json(
+          buildActivityResetResponse({
+            ok: false,
+            ignored: true,
+            reason: latestEvaluation.decision.replace(/_/g, '-'),
+            decision: latestEvaluation.decision,
+            requestId,
+            eventId,
+            user: latestUser,
+            serverTime: now,
+          }),
+        );
+      }
+
+      return res.status(200).json(
+        buildActivityResetResponse({
+          ok: false,
+          ignored: true,
+          reason: 'activity-update-raced',
+          decision: 'activity_update_raced',
+          requestId,
+          eventId,
+          user: latestUser,
+          serverTime: now,
+        }),
+      );
+    }
+
+    console.log(
+      `${logPrefix} success decision=postponed nextCheckInAtUpdated from=${
+        previousNextCheckInAt ? previousNextCheckInAt.toISOString() : 'null'
+      } to=${updatedUser.nextCheckInAt.toISOString()} hardDeadlineAt=${
+        updatedUser.checkInHardDeadlineAt ? updatedUser.checkInHardDeadlineAt.toISOString() : 'null'
+      }`,
+    );
+
+    return res.status(200).json(
+      buildActivityResetResponse({
+        ok: true,
+        decision: 'postponed',
+        requestId,
+        eventId,
+        user: updatedUser,
+        serverTime: now,
+      }),
+    );
   } catch (error) {
     console.error(`${logPrefix} error`, error);
     return res.status(500).json({

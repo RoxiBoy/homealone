@@ -10,11 +10,12 @@ import { PaymentProvider } from './src/contexts/PaymentContext'
 import { DashboardProvider } from './src/contexts/DashboardContext'
 import LoginScreen from './src/screens/auth/LoginScreen'
 import RegisterScreen from './src/screens/auth/RegisterScreen'
+import PasswordResetScreen from './src/screens/auth/PasswordResetScreen'
 import MainScreen from './src/screens/main/MainScreen'
 
 function RootNavigator() {
   const { token, initializing } = useAuth()
-  const [mode, setMode] = useState<'login' | 'register'>('login')
+  const [mode, setMode] = useState<'login' | 'register' | 'reset'>('login')
 
   if (initializing) {
     return (
@@ -26,10 +27,19 @@ function RootNavigator() {
 
   if (!token) {
     if (mode === 'login') {
-      return <LoginScreen onSwitchToRegister={() => setMode('register')} />
+      return (
+        <LoginScreen
+          onSwitchToRegister={() => setMode('register')}
+          onForgotPassword={() => setMode('reset')}
+        />
+      )
     }
 
-    return <RegisterScreen onSwitchToLogin={() => setMode('login')} />
+    if (mode === 'register') {
+      return <RegisterScreen onSwitchToLogin={() => setMode('login')} />
+    }
+
+    return <PasswordResetScreen onBackToLogin={() => setMode('login')} />
   }
 
   return <MainScreen />

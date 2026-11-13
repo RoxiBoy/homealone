@@ -65,21 +65,69 @@ const userSchema = new mongoose.Schema(
         min: 0,
     },
     authSessionExpiresAt: {
-        type: Date,
-        default: null,
+      type: Date,
+      default: null,
+    },
+    lastConnectionAt: {
+      type: Date,
+      default: null,
+      index: true,
+    },
+    lastConnectivityAlertFor: {
+      type: Date,
+      default: null,
+    },
+    lastConnectivityAlertAt: {
+      type: Date,
+      default: null,
     },
     loggedOutAt: {
-        type: Date,
-        default: null,
+      type: Date,
+      default: null,
+    },
+    passwordResetCodeHash: {
+      type: String,
+      default: null,
+    },
+    passwordResetExpiresAt: {
+      type: Date,
+      default: null,
+    },
+    onboardingComplete: {
+      type: Boolean,
+      default: true,
+    },
+    onboardingStep: {
+      type: Number,
+      default: 13,
+      min: 4,
+      max: 13,
+    },
+    contactTestWindowStartedAt: {
+      type: Date,
+      default: null,
+    },
+    contactTestAttempts: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    contactTestAttemptTimestamps: {
+      type: [Date],
+      default: [],
     },
     age: {
         type: Number,
         required: true,
     },
     dnd: {
-        type: Boolean,
-        required: true,
-        default: false
+      type: Boolean,
+      required: true,
+      default: false
+    },
+    dndUntil: {
+      type: Date,
+      default: null,
     },
     sleepTimerEnabled: {
         type: Boolean,
@@ -113,6 +161,16 @@ const userSchema = new mongoose.Schema(
     },
     lastUsageResetAt: {
         type: Date,
+        default: null,
+    },
+    // Last qualifying activity event reported by the device. This is the event
+    // time, not the request arrival time (which stays in lastActiveAt).
+    lastActivityEventAt: {
+        type: Date,
+        default: null,
+    },
+    lastActivityEventId: {
+        type: String,
         default: null,
     },
     checkInIntervalHours: {

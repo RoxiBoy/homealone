@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Alert, ScrollView, Share } from 'react-native';
-import { Text, Button, YStack, XStack, Input } from 'tamagui';
+import { Alert, Platform, ScrollView, Share } from 'react-native';
+import { Text, Button, YStack, XStack } from 'tamagui';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useAuth } from '../../contexts/AuthContext';
 import { useDashboard } from '../../contexts/DashboardContext';
@@ -9,6 +9,10 @@ import { AppCard } from '../../components/AppCard';
 import { AppToggle } from '../../components/AppToggle';
 import { AppSectionHeader } from '../../components/AppSectionHeader';
 import { AppCollapsibleSection } from '../../components/AppCollapsibleSection';
+import {
+  hasCallStatePermission,
+  requestCallStatePermissionFromSettings,
+} from '../../services/callStatePermission';
 import { colors } from '../../theme/colors';
 
 const ACTIVITY_SETTINGS_KEY = '@homealone/activity-settings';
@@ -28,6 +32,7 @@ type ActivitySettings = {
   sleepTimezone: string;
   effectiveDnd: boolean;
   dndReason: DndReason;
+  dndUntil: string | null;
 };
 
 type ReferralInfo = {
@@ -62,6 +67,7 @@ const DEFAULT_SETTINGS: ActivitySettings = {
   sleepTimezone: getDeviceTimezone(),
   effectiveDnd: false,
   dndReason: null,
+  dndUntil: null,
 };
 
 const formatHourLabel = (hour: number) => {
@@ -82,6 +88,7 @@ const buildSettingsFromPayload = (
     sleepTimezone: string;
     effectiveDnd: boolean;
     dndReason: DndReason;
+    dndUntil?: string | null;
   }>,
   fallback: ActivitySettings,
 ): ActivitySettings => ({
@@ -112,6 +119,12 @@ const buildSettingsFromPayload = (
     payload.dndReason === 'manual' || payload.dndReason === 'sleep'
       ? payload.dndReason
       : fallback.dndReason,
+  dndUntil:
+    payload.dndUntil === null
+      ? null
+      : typeof payload.dndUntil === 'string'
+        ? payload.dndUntil
+        : fallback.dndUntil,
 });
 
 const formatters = {
@@ -124,9 +137,22 @@ const formatMoney = (cents: number) => `$${(Number(cents || 0) / 100).toFixed(0)
 
 type SettingsTabProps = {
   initialOpenSection?: string;
+  onboardingPrompt?: string;
+  onboardingContinueLabel?: string;
+  onOnboardingSettingSaved?: (
+    section: 'checkin-interval' | 'countdown' | 'sleep',
+    value: string,
+  ) => void;
+  onOnboardingReferralReviewed?: () => void;
 };
 
-const SettingsTab: React.FC<SettingsTabProps> = ({ initialOpenSection }) => {
+const SettingsTab: React.FC<SettingsTabProps> = ({
+  initialOpenSection,
+  onboardingPrompt,
+  onboardingContinueLabel,
+  onOnboardingSettingSaved,
+  onOnboardingReferralReviewed,
+}) => {
   const { token, notificationsEnabled, user, updateUser } = useAuth();
   const { updateDashboardSettings } = useDashboard();
   const [settings, setSettings] = useState<ActivitySettings>({
@@ -138,12 +164,53 @@ const SettingsTab: React.FC<SettingsTabProps> = ({ initialOpenSection }) => {
     sleepTimezone: user?.sleepTimezone ?? DEFAULT_SETTINGS.sleepTimezone,
     effectiveDnd: user?.effectiveDnd ?? user?.dnd ?? DEFAULT_SETTINGS.effectiveDnd,
     dndReason: user?.dndReason ?? DEFAULT_SETTINGS.dndReason,
+    dndUntil: user?.dndUntil ?? DEFAULT_SETTINGS.dndUntil,
   });
   const [loading, setLoading] = useState(true);
   const [referralLoading, setReferralLoading] = useState(false);
-  const [referralApplying, setReferralApplying] = useState(false);
-  const [referralCodeInput, setReferralCodeInput] = useState('');
   const [referralInfo, setReferralInfo] = useState<ReferralInfo | null>(null);
+  const [callDetectionEnabled, setCallDetectionEnabled] = useState<boolean | null>(null);
+  const [callDetectionBusy, setCallDetectionBusy] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (Platform.OS !== 'android') {
+      setCallDetectionEnabled(false);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    hasCallStatePermission()
+      .then(enabled => {
+        if (!cancelled) setCallDetectionEnabled(enabled);
+      })
+      .catch(() => {
+        if (!cancelled) setCallDetectionEnabled(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleEnableCallDetection = async () => {
+    setCallDetectionBusy(true);
+    try {
+      const result = await requestCallStatePermissionFromSettings();
+      setCallDetectionEnabled(result === 'granted');
+      if (result !== 'granted') {
+        Alert.alert(
+          'Call detection not enabled',
+          'You can enable call detection later in Android Settings > Apps > HomeAlone > Permissions > Phone.',
+        );
+      }
+    } catch (error) {
+      console.log('[SettingsTab] Failed to request call-state permission', error);
+    } finally {
+      setCallDetectionBusy(false);
+    }
+  };
 
   useEffect(() => {
     const loadSettings = async () => {
@@ -160,6 +227,7 @@ const SettingsTab: React.FC<SettingsTabProps> = ({ initialOpenSection }) => {
               sleepTimezone?: string;
               effectiveDnd?: boolean;
               dndReason?: DndReason;
+              dndUntil?: string | null;
             }>('/users/profile', {
               method: 'GET',
               token,
@@ -226,10 +294,17 @@ const SettingsTab: React.FC<SettingsTabProps> = ({ initialOpenSection }) => {
       return 'Check-in alerts are currently silenced by your sleep timer.';
     }
 
-    return 'Check-in alerts are currently silenced manually.';
-  }, [settings.dndReason, settings.effectiveDnd]);
+    if (settings.dndUntil) {
+      return `Manual DND will turn off automatically at ${new Date(settings.dndUntil).toLocaleTimeString([], {
+        hour: 'numeric',
+        minute: '2-digit',
+      })}.`;
+    }
 
-  const persistSettings = async (next: ActivitySettings) => {
+    return 'Manual DND will turn off automatically each morning.';
+  }, [settings.dndReason, settings.dndUntil, settings.effectiveDnd]);
+
+  const persistSettings = async (next: ActivitySettings): Promise<boolean> => {
     setSettings(next);
     updateDashboardSettings({
       checkInIntervalHours: next.checkInTime,
@@ -241,6 +316,7 @@ const SettingsTab: React.FC<SettingsTabProps> = ({ initialOpenSection }) => {
       sleepTimezone: next.sleepTimezone || getDeviceTimezone(),
       effectiveDnd: next.effectiveDnd,
       dndReason: next.dndReason,
+      dndUntil: next.dndUntil,
     });
 
     const localSettings = {
@@ -268,8 +344,9 @@ const SettingsTab: React.FC<SettingsTabProps> = ({ initialOpenSection }) => {
         sleepTimezone: next.sleepTimezone,
         effectiveDnd: next.effectiveDnd,
         dndReason: next.dndReason,
+        dndUntil: next.dndUntil,
       });
-      return;
+      return true;
     }
 
     try {
@@ -299,6 +376,7 @@ const SettingsTab: React.FC<SettingsTabProps> = ({ initialOpenSection }) => {
         sleepTimezone: merged.sleepTimezone,
         effectiveDnd: merged.effectiveDnd,
         dndReason: merged.dndReason,
+        dndUntil: merged.dndUntil,
       });
       await updateUser({
         checkInIntervalHours: merged.checkInTime,
@@ -310,18 +388,37 @@ const SettingsTab: React.FC<SettingsTabProps> = ({ initialOpenSection }) => {
         sleepTimezone: merged.sleepTimezone,
         effectiveDnd: merged.effectiveDnd,
         dndReason: merged.dndReason,
+        dndUntil: merged.dndUntil,
       });
+      return true;
     } catch (error) {
       console.warn('[SettingsTab] Failed to save settings on server', error);
+      return false;
     }
   };
 
-  const updateSettingsPartial = (patch: Partial<ActivitySettings>) => {
-    persistSettings({
+  const updateSettingsPartial = async (patch: Partial<ActivitySettings>) => {
+    const next = {
       ...settings,
       ...patch,
       sleepTimezone: patch.sleepTimezone || settings.sleepTimezone || getDeviceTimezone(),
-    });
+    };
+    const persisted = await persistSettings(next);
+    if (!persisted) return;
+
+    if ('checkInTime' in patch) {
+      onOnboardingSettingSaved?.('checkin-interval', `Check-in every ${next.checkInTime} hours`);
+    } else if ('countdownTime' in patch) {
+      onOnboardingSettingSaved?.('countdown', `Response time set to ${next.countdownTime} minutes`);
+    } else if (
+      next.sleepTimerEnabled &&
+      ('sleepTimerEnabled' in patch || 'sleepStartHour' in patch || 'sleepEndHour' in patch)
+    ) {
+      onOnboardingSettingSaved?.(
+        'sleep',
+        `Sleep time set to ${formatters.hour(next.sleepStartHour)}–${formatters.hour(next.sleepEndHour)}`,
+      );
+    }
   };
 
   const shareReferralCode = async () => {
@@ -342,42 +439,54 @@ const SettingsTab: React.FC<SettingsTabProps> = ({ initialOpenSection }) => {
     }
   };
 
-  const applyReferralCode = async () => {
-    const normalizedCode = referralCodeInput.trim().toUpperCase();
-    if (!normalizedCode) {
-      Alert.alert('Referral code required', 'Enter a referral code to apply it.');
-      return;
-    }
-
-    if (!token) {
-      Alert.alert('Sign in required', 'Please sign in to apply a referral code.');
-      return;
-    }
-
-    try {
-      setReferralApplying(true);
-      const response = await apiFetch<{ referral: ReferralInfo; message: string }>(
-        '/users/referral/apply',
-        {
-          method: 'POST',
-          token,
-          body: JSON.stringify({ code: normalizedCode }),
-        },
-      );
-      setReferralInfo(response.referral);
-      await updateUser({ referral: response.referral });
-      setReferralCodeInput('');
-      Alert.alert('Referral applied', response.message || 'Referral code applied successfully.');
-    } catch (error: any) {
-      Alert.alert('Could not apply referral code', error?.message || 'Please try again.');
-    } finally {
-      setReferralApplying(false);
-    }
-  };
-
   return (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 32 }}>
       <YStack padding={16} space={16}>
+        {onboardingPrompt ? (
+          <AppCard accent="warning">
+            <Text fontSize={15} lineHeight={22} color={colors.text.primary}>
+              {onboardingPrompt}
+            </Text>
+            {onOnboardingReferralReviewed ? (
+              <Button
+                marginTop={12}
+                height={46}
+                borderRadius={12}
+                backgroundColor={colors.primary.base}
+                borderWidth={0}
+                onPress={onOnboardingReferralReviewed}
+              >
+                <Text fontSize={15} fontWeight="800" color="#FFFFFF">I Understand</Text>
+              </Button>
+            ) : null}
+            {onboardingContinueLabel && onOnboardingSettingSaved ? (
+              <Button
+                marginTop={12}
+                height={46}
+                borderRadius={12}
+                backgroundColor={colors.primary.base}
+                borderWidth={0}
+                disabled={loading}
+                opacity={loading ? 0.6 : 1}
+                onPress={() => {
+                  if (initialOpenSection === 'checkin-interval') {
+                    onOnboardingSettingSaved('checkin-interval', `Check-in every ${settings.checkInTime} hours`);
+                  } else if (initialOpenSection === 'countdown') {
+                    onOnboardingSettingSaved('countdown', `Response time set to ${settings.countdownTime} minutes`);
+                  } else if (initialOpenSection === 'sleep' && settings.sleepTimerEnabled) {
+                    onOnboardingSettingSaved(
+                      'sleep',
+                      `Sleep time set to ${formatters.hour(settings.sleepStartHour)}–${formatters.hour(settings.sleepEndHour)}`,
+                    );
+                  }
+                }}
+              >
+                <Text fontSize={15} fontWeight="800" color="#FFFFFF">{onboardingContinueLabel}</Text>
+              </Button>
+            ) : null}
+          </AppCard>
+        ) : null}
+
         {notificationsEnabled === false && (
           <AppCard accent="danger">
             <Text fontSize={15} fontWeight="600" color={colors.accent.danger}>
@@ -417,11 +526,9 @@ const SettingsTab: React.FC<SettingsTabProps> = ({ initialOpenSection }) => {
                   {settings.dnd ? 'Alerts silenced' : 'Check-ins active'}
                 </Text>
               </YStack>
-              <AppToggle
+            <AppToggle
                 checked={settings.dnd}
-                onCheckedChange={(val) =>
-                  updateSettingsPartial({ dnd: val })
-                }
+                onCheckedChange={(val) => updateSettingsPartial({ dnd: val, sleepTimezone: getDeviceTimezone() })}
               />
             </XStack>
             <Text fontSize={15} color={colors.text.tertiary} marginTop={8}>
@@ -429,6 +536,60 @@ const SettingsTab: React.FC<SettingsTabProps> = ({ initialOpenSection }) => {
             </Text>
           </AppCard>
         </AppCollapsibleSection>
+
+        {Platform.OS === 'android' ? (
+          <AppCollapsibleSection
+            title="Call detection"
+            subtitle="Recognise answered or outgoing calls as activity, so a call does not trigger a false alarm."
+            defaultOpen={false}
+          >
+            <AppCard>
+              <YStack paddingVertical={4}>
+                <Text
+                  fontSize={13}
+                  color={colors.text.tertiary}
+                  textTransform="uppercase"
+                  letterSpacing={0.8}
+                >
+                  Status
+                </Text>
+                <Text
+                  fontSize={28}
+                  fontWeight="900"
+                  color={callDetectionEnabled ? colors.accent.success : colors.accent.warning}
+                >
+                  {callDetectionEnabled === null
+                    ? 'Checking…'
+                    : callDetectionEnabled
+                      ? 'Enabled'
+                      : 'Not enabled'}
+                </Text>
+                <Text fontSize={14} lineHeight={20} color={colors.text.secondary} marginTop={4}>
+                  {callDetectionEnabled
+                    ? 'Answered and outgoing calls count as activity. HomeAlone does not record calls or listen to audio.'
+                    : 'Without this, calls may not count as activity. You can enable it here or later in Android settings.'}
+                </Text>
+              </YStack>
+
+              {!callDetectionEnabled ? (
+                <Button
+                  marginTop={12}
+                  height={46}
+                  borderRadius={12}
+                  backgroundColor={colors.primary.base}
+                  borderWidth={0}
+                  disabled={callDetectionBusy}
+                  opacity={callDetectionBusy ? 0.6 : 1}
+                  onPress={handleEnableCallDetection}
+                >
+                  <Text fontSize={15} fontWeight="800" color="#FFFFFF">
+                    {callDetectionBusy ? 'Requesting…' : 'Enable call detection'}
+                  </Text>
+                </Button>
+              ) : null}
+            </AppCard>
+          </AppCollapsibleSection>
+        ) : null}
 
         {loading ? (
           <Text fontSize={15} color={colors.text.secondary} textAlign="center" marginTop={16}>
@@ -700,11 +861,12 @@ const SettingsTab: React.FC<SettingsTabProps> = ({ initialOpenSection }) => {
             </AppCollapsibleSection>
 
             {/* Referral */}
-            <AppSectionHeader
+            <AppCollapsibleSection
               title="Referral program"
               subtitle="Invite trusted friends and track your referral rewards."
-            />
-            <AppCard accent="info">
+              defaultOpen={initialOpenSection === 'referral'}
+            >
+            <AppCard accent={initialOpenSection === 'referral' ? 'warning' : 'info'}>
               <YStack space={12}>
                 <YStack space={4}>
                   <Text fontSize={13} color={colors.text.tertiary} textTransform="uppercase" letterSpacing={0.8}>
@@ -759,46 +921,9 @@ const SettingsTab: React.FC<SettingsTabProps> = ({ initialOpenSection }) => {
                   </Text>
                 </Button>
 
-                {referralInfo?.referredBy ? (
-                  <Text fontSize={13} color={colors.text.secondary}>
-                    A referral code has already been applied to this account.
-                  </Text>
-                ) : (
-                  <YStack space={8}>
-                    <Input
-                      placeholder="Apply a referral code"
-                      value={referralCodeInput}
-                      onChangeText={(text) => setReferralCodeInput(text.toUpperCase())}
-                      autoCapitalize="characters"
-                      autoCorrect={false}
-                      color={colors.text.primary}
-                      placeholderTextColor={colors.text.tertiary}
-                      height={48}
-                      borderRadius={12}
-                      fontSize={16}
-                      borderWidth={1}
-                      borderColor={colors.border}
-                      paddingHorizontal={14}
-                      backgroundColor={colors.bg.card}
-                    />
-                    <Button
-                      height={44}
-                      borderRadius={12}
-                      backgroundColor="transparent"
-                      borderWidth={1}
-                      borderColor={colors.border}
-                      onPress={applyReferralCode}
-                      disabled={referralApplying}
-                      opacity={referralApplying ? 0.6 : 1}
-                    >
-                      <Text fontSize={14} fontWeight="600" color={colors.text.primary}>
-                        {referralApplying ? 'Applying…' : 'Apply code'}
-                      </Text>
-                    </Button>
-                  </YStack>
-                )}
               </YStack>
             </AppCard>
+            </AppCollapsibleSection>
 
             {/* How it works */}
             <AppSectionHeader title="How it works" />

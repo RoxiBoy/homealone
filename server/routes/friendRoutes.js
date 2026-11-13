@@ -12,6 +12,9 @@ router.get('/', friendController.getFriends);
 // Add a new friend
 router.post('/', friendController.addFriend);
 
+// Send a call, SMS, and email confirming the emergency contact nomination.
+router.post('/:id/test', friendController.testFriend);
+
 // Update a friend
 router.put('/:id', friendController.updateFriend);
 

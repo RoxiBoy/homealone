@@ -35,9 +35,11 @@ function formatMoney(cents: number) {
 
 type DashboardTabProps = {
   onNavigate?: (tab: string, params?: Record<string, string>) => void;
+  onboardingPrompt?: string;
+  highlightCard?: 'checkin-interval' | 'countdown' | 'emergency' | 'sleep' | 'referral';
 };
 
-const DashboardTab: React.FC<DashboardTabProps> = ({ onNavigate }) => {
+const DashboardTab: React.FC<DashboardTabProps> = ({ onNavigate, onboardingPrompt, highlightCard }) => {
   const { dashboard, loading, refreshing, error, refreshDashboard } = useDashboard();
 
   if (loading && !dashboard) {
@@ -96,6 +98,14 @@ const DashboardTab: React.FC<DashboardTabProps> = ({ onNavigate }) => {
       }
     >
       <YStack space={10}>
+        {onboardingPrompt ? (
+          <AppCard accent="warning">
+            <Text fontSize={15} lineHeight={22} color={colors.text.primary}>
+              {onboardingPrompt}
+            </Text>
+          </AppCard>
+        ) : null}
+
         {error ? (
           <AppCard accent="warning">
             <Text fontSize={16} color={colors.accent.warning}>
@@ -158,7 +168,7 @@ const DashboardTab: React.FC<DashboardTabProps> = ({ onNavigate }) => {
             activeOpacity={0.7}
             onPress={() => onNavigate?.('settings', { focusSection: 'checkin-interval' })}
           >
-            <AppCard flex={1} padding={14}>
+            <AppCard flex={1} padding={14} accent={highlightCard === 'checkin-interval' ? 'warning' : 'none'}>
               <Text fontSize={14} fontWeight="800" textTransform="uppercase" color={colors.text.tertiary}>
                 Check-in every
               </Text>
@@ -175,7 +185,7 @@ const DashboardTab: React.FC<DashboardTabProps> = ({ onNavigate }) => {
             activeOpacity={0.7}
             onPress={() => onNavigate?.('settings', { focusSection: 'countdown' })}
           >
-            <AppCard flex={1} padding={14}>
+            <AppCard flex={1} padding={14} accent={highlightCard === 'countdown' ? 'warning' : 'none'}>
               <Text fontSize={14} fontWeight="800" textTransform="uppercase" color={colors.text.tertiary}>
                 Respond within
               </Text>
@@ -231,7 +241,7 @@ const DashboardTab: React.FC<DashboardTabProps> = ({ onNavigate }) => {
           activeOpacity={0.7}
           onPress={() => onNavigate?.('emergency')}
         >
-          <AppCard>
+          <AppCard accent={highlightCard === 'emergency' ? 'warning' : 'none'}>
             <YStack space={12}>
               <XStack alignItems="center" justifyContent="space-between">
                 <Text fontSize={14} fontWeight="800" textTransform="uppercase" color={colors.text.tertiary}>
@@ -260,7 +270,7 @@ const DashboardTab: React.FC<DashboardTabProps> = ({ onNavigate }) => {
                         {primaryContact.name}
                       </Text>
                       <Text fontSize={13} color={colors.text.secondary} lineHeight={19}>
-                        Priority {primaryContact.priority} - {`${primaryContact.countryCode || ''}${primaryContact.phone}`}
+                        {`${primaryContact.countryCode || ''}${primaryContact.phone}`}
                       </Text>
                       {primaryContact.email ? (
                         <Text fontSize={13} color={colors.text.secondary} lineHeight={19}>
@@ -285,7 +295,7 @@ const DashboardTab: React.FC<DashboardTabProps> = ({ onNavigate }) => {
             activeOpacity={0.7}
             onPress={() => onNavigate?.('settings', { focusSection: 'sleep' })}
           >
-            <AppCard flex={1} padding={14}>
+            <AppCard flex={1} padding={14} accent={highlightCard === 'sleep' ? 'warning' : 'none'}>
               <Text fontSize={14} fontWeight="800" textTransform="uppercase" color={colors.text.tertiary}>
                 Sleep timer
               </Text>
@@ -300,9 +310,9 @@ const DashboardTab: React.FC<DashboardTabProps> = ({ onNavigate }) => {
           <TouchableOpacity
             style={{ flex: 1 }}
             activeOpacity={0.7}
-            onPress={() => onNavigate?.('settings')}
+            onPress={() => onNavigate?.('settings', { focusSection: 'referral' })}
           >
-            <AppCard flex={1} padding={14}>
+            <AppCard flex={1} padding={14} accent={highlightCard === 'referral' ? 'warning' : 'none'}>
               <Text fontSize={14} fontWeight="800" textTransform="uppercase" color={colors.text.tertiary}>
                 Referral credit
               </Text>

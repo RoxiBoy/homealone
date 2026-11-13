@@ -1,4 +1,5 @@
 const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
 const User = require('../models/User');
 const CheckInSession = require('../models/CheckInSession');
 const {
@@ -7,6 +8,9 @@ const {
 } = require('../services/checkInWindowService');
 const { buildUserResponse } = require('../services/userResponseService');
 const { ensureReferralCode, sanitizeReferralCode } = require('../services/referralService');
+const { getNextLocalHourDate } = require('../services/sleepWindowService');
+const { sendPasswordResetCode } = require('../services/brevoEmailService');
+const { isValidPassword, PASSWORD_POLICY_MESSAGE } = require('../services/passwordPolicy');
 const {
   clearCheckInSchedule,
   hasActiveSubscription,
@@ -42,6 +46,14 @@ exports.register = async (req, res) => {
       return res.status(400).json({
         message: 'Missing or invalid registration fields',
       });
+    }
+
+    if (!isValidPassword(password)) {
+      return res.status(400).json({ message: PASSWORD_POLICY_MESSAGE });
+    }
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ message: 'Enter a valid email address' });
     }
 
     // Check if user already exists
@@ -80,6 +92,8 @@ exports.register = async (req, res) => {
       phone: cleanPhone,
       age: numericAge,
       referredBy: referrer ? referrer._id : null,
+      onboardingComplete: false,
+      onboardingStep: 4,
     });
 
     await user.save();
@@ -111,10 +125,13 @@ exports.register = async (req, res) => {
 exports.login = async (req, res) => {
   try {
     const { username, password } = req.body;
-    console.log(`Trying loggin in for: ${username}`)
+    const loginId = String(username || '').trim();
+    console.log(`Trying login for: ${loginId}`)
 
     // Find user
-    const user = await User.findOne({ username });
+    const user = await User.findOne({
+      $or: [{ username: loginId }, { email: loginId.toLowerCase() }],
+    });
     if (!user) {
       return res.status(401).json({ message: 'Invalid credentials' });
     }
@@ -129,6 +146,17 @@ exports.login = async (req, res) => {
     user.loggedOutAt = null;
     user.authSessionExpiresAt = getAuthSessionExpiresAt(now);
     user.authTokenVersion = Number(user.authTokenVersion || 0);
+    user.lastConnectionAt = now;
+    if (user.dnd === true && user.dndUntil && user.dndUntil <= now) {
+      user.dnd = false;
+      user.dndUntil = null;
+    } else if (user.dnd === true && !user.dndUntil) {
+      user.dndUntil = getNextLocalHourDate(
+        now,
+        user.sleepTimezone,
+        user.sleepTimerEnabled === true ? user.sleepEndHour : 7,
+      );
+    }
 
     // Ensure the user has a nextCheckInAt scheduled (server-driven timer)
     try {
@@ -188,6 +216,98 @@ exports.login = async (req, res) => {
         error: error.message,
         });
     }
+};
+
+exports.requestPasswordReset = async (req, res) => {
+  const genericResponse = {
+    message: 'If an account exists for that email, a password reset code has been sent.',
+  };
+
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(200).json(genericResponse);
+    }
+
+    const user = await User.findOne({ email }).exec();
+    if (!user) {
+      return res.status(200).json(genericResponse);
+    }
+
+    const code = crypto.randomInt(100000, 1000000).toString();
+    user.passwordResetCodeHash = crypto.createHash('sha256').update(code).digest('hex');
+    user.passwordResetExpiresAt = new Date(Date.now() + 15 * 60 * 1000);
+    await user.save();
+
+    const delivery = await sendPasswordResetCode(user.name, user.email, code);
+    if (!delivery.ok) {
+      console.warn('[authController.requestPasswordReset] Reset code email was not delivered', delivery.reason);
+    }
+
+    return res.status(200).json(genericResponse);
+  } catch (error) {
+    console.error('[authController.requestPasswordReset] error', error);
+    return res.status(200).json(genericResponse);
+  }
+};
+
+exports.confirmPasswordReset = async (req, res) => {
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const code = String(req.body?.code || '').trim();
+    const password = req.body?.password;
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\d{6}$/.test(code)) {
+      return res.status(400).json({ message: 'The reset code or email is invalid or expired.' });
+    }
+    if (!isValidPassword(password)) {
+      return res.status(400).json({ message: PASSWORD_POLICY_MESSAGE });
+    }
+
+    const now = new Date();
+    const submittedHash = crypto.createHash('sha256').update(code).digest('hex');
+    const user = await User.findOneAndUpdate(
+      {
+        email,
+        passwordResetCodeHash: submittedHash,
+        passwordResetExpiresAt: { $gt: now },
+      },
+      {
+        $set: {
+          passwordResetCodeHash: null,
+          passwordResetExpiresAt: null,
+        },
+      },
+      { new: true },
+    ).exec();
+    if (!user) {
+      return res.status(400).json({ message: 'The reset code or email is invalid or expired.' });
+    }
+
+    const pendingSession = await CheckInSession.findOne({ user: user._id, status: 'pending' })
+      .sort({ createdAt: -1 })
+      .exec();
+    if (pendingSession) {
+      pendingSession.status = 'expired';
+      pendingSession.resolutionReason = 'user_logout';
+      pendingSession.resolvedAt = new Date();
+      await pendingSession.save();
+    }
+
+    user.password = password;
+    user.authTokenVersion = Number(user.authTokenVersion || 0) + 1;
+    user.authSessionExpiresAt = null;
+    user.loggedOutAt = new Date();
+    user.fcmToken = null;
+    user.isActive = false;
+    clearCheckInSchedule(user);
+    await user.save();
+
+    return res.status(200).json({ message: 'Password updated. Please log in with your new password.' });
+  } catch (error) {
+    console.error('[authController.confirmPasswordReset] error', error);
+    return res.status(500).json({ message: 'Could not reset the password right now. Please try again.' });
+  }
 };
 
 // Logout user — clears server-side session state so the scheduler stops and push tokens are removed.

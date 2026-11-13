@@ -2,16 +2,20 @@ const User = require('./models/User');
 const CheckInSession = require('./models/CheckInSession');
 const { sendCheckInNotification } = require('./services/pushService');
 const { initiateEmergencyProtocol } = require('./services/emergencyProtocolService');
-const { getEffectiveDndState } = require('./services/sleepWindowService');
+const { getEffectiveDndState, getNextLocalHourDate } = require('./services/sleepWindowService');
 const { armCheckInWindowRespectingSleep } = require('./services/checkInWindowService');
 const {
   clearCheckInSchedule,
   hasActiveSubscription,
 } = require('./services/subscriptionAccessService');
 const { isMonitoringSessionActive } = require('./services/authSessionService');
+const { sendStaleConnectionAlerts } = require('./services/connectivityAlertService');
+const { reconcileResolvedCheckIns } = require('./services/checkInReconciliationService');
 const { GRACE_PERIOD_MS } = require('./config/constants');
 
 const SCHEDULER_INTERVAL_MS = 5000; // run every 5 seconds
+const CONNECTIVITY_ALERT_CHECK_INTERVAL_MS = 5 * 60 * 1000;
+let lastConnectivityAlertCheckAt = 0;
 // Grace period (ms) added beyond responseDeadline before scheduler escalation.
 const parsedActiveStateFreshMs = Number(process.env.ACTIVE_STATE_FRESH_MS);
 const ACTIVE_STATE_FRESH_MS =
@@ -32,6 +36,66 @@ function isFreshActiveState(user, now) {
   return now.getTime() - lastActiveAt.getTime() <= ACTIVE_STATE_FRESH_MS;
 }
 
+async function processManualDndExpirations(now) {
+  const dndUsers = await User.find({
+    dnd: true,
+    $or: [
+      { dndUntil: { $lte: now } },
+      { dndUntil: null },
+    ],
+  }).exec();
+
+  for (const user of dndUsers) {
+    try {
+      if (!user.dndUntil) {
+        const nextDndReset = getNextLocalHourDate(
+          now,
+          user.sleepTimezone,
+          user.sleepTimerEnabled === true ? user.sleepEndHour : 7,
+        );
+        await User.updateOne(
+          { _id: user._id, dnd: true, $or: [{ dndUntil: null }, { dndUntil: { $exists: false } }] },
+          { $set: { dndUntil: nextDndReset } },
+        ).exec();
+        continue;
+      }
+
+      const resetUser = await User.findOneAndUpdate(
+        { _id: user._id, dnd: true, dndUntil: { $lte: now } },
+        { $set: { dnd: false, dndUntil: null } },
+        { new: true },
+      ).exec();
+      if (!resetUser || resetUser.checkInStatus === 'emergency') {
+        continue;
+      }
+
+      const pendingSession = await CheckInSession.findOne({
+        user: resetUser._id,
+        status: 'pending',
+      })
+        .sort({ createdAt: -1 })
+        .exec();
+      if (pendingSession) {
+        pendingSession.status = 'expired';
+        pendingSession.resolutionReason = 'suppressed';
+        pendingSession.resolvedAt = now;
+        await pendingSession.save();
+      }
+
+      resetUser.checkInStatus = 'ok';
+      if (hasActiveSubscription(resetUser, now) && isMonitoringSessionActive(resetUser, now)) {
+        armCheckInWindowRespectingSleep(resetUser, now);
+      } else {
+        clearCheckInSchedule(resetUser);
+      }
+      await resetUser.save();
+      console.log('[CheckInScheduler] Automatically reset manual DND for user', resetUser._id.toString());
+    } catch (error) {
+      console.error('[CheckInScheduler] Failed to reset DND for user', user._id.toString(), error);
+    }
+  }
+}
+
 async function schedulerTick() {
   const now = new Date();
   try {
@@ -44,6 +108,18 @@ async function schedulerTick() {
       },
       { $set: { isActive: false } },
     ).exec();
+
+    // Repair session/user divergence before doing any new work. A session
+    // transition is final; if the follow-up user save failed, this pass moves
+    // the derived user document forward.
+    try {
+      const repaired = await reconcileResolvedCheckIns(now);
+      if (repaired > 0) {
+        console.log('[CheckInScheduler] Reconciled', repaired, 'user(s) after session resolution');
+      }
+    } catch (error) {
+      console.error('[CheckInScheduler] Failed to reconcile resolved check-ins', error);
+    }
 
     const expiredAuthUsers = await User.find({
       checkInStatus: { $ne: 'emergency' },
@@ -82,6 +158,17 @@ async function schedulerTick() {
           user._id.toString(),
           err,
         );
+      }
+    }
+
+    await processManualDndExpirations(now);
+
+    if (now.getTime() - lastConnectivityAlertCheckAt >= CONNECTIVITY_ALERT_CHECK_INTERVAL_MS) {
+      lastConnectivityAlertCheckAt = now.getTime();
+      try {
+        await sendStaleConnectionAlerts(now);
+      } catch (error) {
+        console.error('[CheckInScheduler] Failed processing 24-hour connection alerts', error);
       }
     }
 

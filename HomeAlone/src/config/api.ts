@@ -13,6 +13,11 @@ export function setOnAuthFailure(cb: () => void) {
   _isHandlingAuthFailure = false;
 }
 
+export type ApiError = Error & {
+  status?: number;
+  data?: any;
+};
+
 export async function apiFetch<T>(
   path: string,
   options: ApiFetchOptions = {},
@@ -47,7 +52,12 @@ export async function apiFetch<T>(
 
   if (!response.ok) {
     const message = data?.message || `Request failed with status ${response.status}`;
-    throw new Error(message);
+    const error = new Error(message) as ApiError;
+    // Additive fields so callers can branch on HTTP status (for example 409
+    // when another process already resolved a check-in session).
+    error.status = response.status;
+    error.data = data;
+    throw error;
   }
 
   return data as T;

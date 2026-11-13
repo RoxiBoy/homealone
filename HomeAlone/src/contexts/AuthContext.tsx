@@ -16,6 +16,7 @@ import {
   runActivityResetCheck,
 } from '../services/activityResetWorker';
 import { clearFullScreenCheckInAlert } from '../services/fullScreenCheckIn';
+import { shouldSuppressForegroundActivity } from '../services/checkInActivityGuard';
 
 
 export type AuthUser = {
@@ -35,7 +36,10 @@ export type AuthUser = {
   sleepTimezone?: string;
   effectiveDnd?: boolean;
   dndReason?: 'manual' | 'sleep' | null;
+  dndUntil?: string | null;
   isActive: boolean;
+  onboardingComplete?: boolean;
+  onboardingStep?: number;
   serviceActive?: boolean;
   requiresSubscription?: boolean;
   referral?: {
@@ -52,13 +56,11 @@ export type AuthUser = {
 };
 
 export type RegisterPayload = {
-  username: string;
   password: string;
   name: string;
   email: string;
   phone: string;
   age: number;
-  referralCode?: string;
 };
 
 type AuthContextValue = {
@@ -91,7 +93,10 @@ const normalizeUser = (raw: any): AuthUser => {
       raw?.dndReason === 'manual' || raw?.dndReason === 'sleep'
         ? raw.dndReason
         : null,
+    dndUntil: typeof raw?.dndUntil === 'string' ? raw.dndUntil : null,
     isActive: typeof raw?.isActive === 'boolean' ? raw.isActive : false,
+    onboardingComplete: typeof raw?.onboardingComplete === 'boolean' ? raw.onboardingComplete : true,
+    onboardingStep: Number.isInteger(raw?.onboardingStep) ? raw.onboardingStep : 13,
     serviceActive: typeof raw?.serviceActive === 'boolean' ? raw.serviceActive : false,
     requiresSubscription:
       typeof raw?.requiresSubscription === 'boolean' ? raw.requiresSubscription : true,
@@ -216,13 +221,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const register = useCallback(async (payload: RegisterPayload) => {
       setLoading(true);
       try {
-        console.log("[AuthContext Registet ] Registering")
+        const email = payload.email.trim().toLowerCase();
         await apiFetch<{ message: string }>('/auth/register', {
           method: 'POST',
-          body: JSON.stringify(payload),
+          body: JSON.stringify({ ...payload, username: email, email }),
         });
 
-        await login(payload.username, payload.password);
+        await login(email, payload.password);
       } catch(error){
         console.log(`[AuthContext Regiter] Error registering user: ${error}`);
         throw error;
@@ -324,8 +329,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       try {
         const result = await runActivityResetCheck({
           tokenOverride: token,
-          forceActive: true,
-          source: 'auth-foreground-tick',
+          forceActive: !shouldSuppressForegroundActivity(),
+          trigger: 'auth-foreground-tick',
         });
         console.log(
           `[AuthContext][activity][${tickId}] tick result`,

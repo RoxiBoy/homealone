@@ -4,10 +4,11 @@ import notifee, {
   AndroidImportance,
   AndroidVisibility,
 } from '@notifee/react-native';
+import { markCheckInAlertShown } from './checkInActivityGuard';
 
 // Versioned channel ID forces Android to create a fresh channel with sound settings.
 // Existing channels keep old settings and cannot be mutated reliably.
-const CHECKIN_CHANNEL_ID = 'checkin-alerts-alarm-v4';
+const CHECKIN_CHANNEL_ID = 'checkin-alerts-alarm-v5';
 const CHECKIN_SILENT_CHANNEL_ID = 'checkin-alerts-silent-v2';
 export const CHECKIN_NOTIFICATION_ID = 'homealone-checkin-alert';
 const DEFAULT_ALARM_RING_MS = 120_000;
@@ -112,6 +113,8 @@ export async function showFullScreenCheckInAlert(
   sessionId?: string,
   options?: { alarmRingMs?: number },
 ): Promise<void> {
+  markCheckInAlertShown();
+
   if (Platform.OS !== 'android') {
     return;
   }

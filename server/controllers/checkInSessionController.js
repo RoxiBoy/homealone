@@ -74,6 +74,29 @@ exports.startSession = async (req, res) => {
   }
 };
 
+function buildResolution(session) {
+  if (!session) {
+    return null;
+  }
+
+  return {
+    sessionId: session._id ? session._id.toString() : null,
+    status: session.status,
+    resolutionReason: session.resolutionReason || null,
+    resolvedAt: session.resolvedAt || null,
+  };
+}
+
+function buildActiveSessionResponse({ state, session, resolution, serverTime }) {
+  return {
+    state,
+    // Keep the legacy field exactly as before: active session or null.
+    session: session || null,
+    resolution: resolution || null,
+    serverTime: (serverTime || new Date()).toISOString(),
+  };
+}
+
 // Get the latest active check-in session (pending or fresh emergency) for the user.
 exports.getActiveSession = async (req, res) => {
   try {
@@ -83,34 +106,96 @@ exports.getActiveSession = async (req, res) => {
       .sort({ createdAt: -1 })
       .exec();
 
-    if (!session || !['pending', 'emergency'].includes(session.status)) {
-      return res.status(200).json({ session: null });
-    }
-
     const now = new Date();
     const user = await User.findById(req.userId).exec();
 
-    if (user && !hasActiveSubscription(user, now)) {
+    if (
+      session &&
+      ['pending', 'emergency'].includes(session.status) &&
+      user &&
+      !hasActiveSubscription(user, now)
+    ) {
       session.status = 'expired';
       session.resolutionReason = 'suppressed';
       session.resolvedAt = now;
       await session.save();
       clearCheckInSchedule(user);
       await user.save();
-      return res.status(200).json({ session: null });
+      return res.status(200).json(
+        buildActiveSessionResponse({
+          state: 'resolved',
+          session: null,
+          resolution: buildResolution(session),
+          serverTime: now,
+        }),
+      );
     }
 
-    if (session.status === 'pending' && now.getTime() >= session.responseDeadline.getTime() + GRACE_PERIOD_MS) {
+    if (!session) {
+      return res.status(200).json(
+        buildActiveSessionResponse({
+          state: 'none',
+          session: null,
+          resolution: null,
+          serverTime: now,
+        }),
+      );
+    }
+
+    if (
+      session.status === 'pending' &&
+      now.getTime() >= session.responseDeadline.getTime() + GRACE_PERIOD_MS
+    ) {
       await initiateEmergencyProtocol({
         sessionId: session._id,
         userId: req.userId,
         reason: 'get-active-session-timeout',
       });
+
+      session = await CheckInSession.findById(session._id);
     }
 
-    session = await CheckInSession.findById(session._id);
+    if (!session) {
+      return res.status(200).json(
+        buildActiveSessionResponse({
+          state: 'none',
+          session: null,
+          resolution: null,
+          serverTime: now,
+        }),
+      );
+    }
 
-    return res.status(200).json({ session });
+    if (session.status === 'pending') {
+      return res.status(200).json(
+        buildActiveSessionResponse({
+          state: 'pending',
+          session,
+          resolution: null,
+          serverTime: now,
+        }),
+      );
+    }
+
+    if (session.status === 'emergency') {
+      return res.status(200).json(
+        buildActiveSessionResponse({
+          state: 'emergency',
+          session,
+          resolution: null,
+          serverTime: now,
+        }),
+      );
+    }
+
+    return res.status(200).json(
+      buildActiveSessionResponse({
+        state: 'resolved',
+        session: null,
+        resolution: buildResolution(session),
+        serverTime: now,
+      }),
+    );
   } catch (error) {
     console.error('[checkInSessionController.getActiveSession] error', error);
     return res.status(500).json({
@@ -125,24 +210,28 @@ exports.respondOk = async (req, res) => {
   try {
     const { id } = req.params;
 
-    const session = await CheckInSession.findOne({ _id: id, user: req.userId });
+    const now = new Date();
+    const session = await CheckInSession.findOneAndUpdate(
+      { _id: id, user: req.userId, status: 'pending' },
+      {
+        $set: {
+          status: 'ok',
+          resolutionReason: 'ok',
+          resolvedAt: now,
+        },
+      },
+      { new: true },
+    ).exec();
     if (!session) {
-      return res.status(404).json({ message: 'Check-in session not found' });
-    }
-
-    // Guard: only pending sessions can be acknowledged
-    if (session.status !== 'pending') {
+      const existingSession = await CheckInSession.findOne({ _id: id, user: req.userId }).exec();
+      if (!existingSession) {
+        return res.status(404).json({ message: 'Check-in session not found' });
+      }
       return res.status(409).json({
         message: 'Session is not in a pending state',
-        currentStatus: session.status,
+        currentStatus: existingSession.status,
       });
     }
-
-    const now = new Date();
-    session.status = 'ok';
-    session.resolutionReason = 'ok';
-    session.resolvedAt = now;
-    await session.save();
 
     const user = await User.findById(req.userId).select('-password');
     if (!user) {
@@ -153,16 +242,27 @@ exports.respondOk = async (req, res) => {
     user.checkInStatus = 'ok';
     user.isActive = true;
 
-    if (hasActiveSubscription(user, now)) {
-      // Schedule the next window and reset hard-deadline cap.
-      armCheckInWindowRespectingSleep(user, now);
-    } else {
-      clearCheckInSchedule(user);
+    let reconcile = false;
+    try {
+      if (hasActiveSubscription(user, now)) {
+        // Schedule the next window and reset hard-deadline cap.
+        armCheckInWindowRespectingSleep(user, now);
+      } else {
+        clearCheckInSchedule(user);
+      }
+
+      await user.save();
+    } catch (saveError) {
+      // The session transition is final. The scheduler reconciliation pass
+      // will repair the user document on the next tick.
+      reconcile = true;
+      console.error(
+        '[checkInSessionController.respondOk] user save failed after session transition',
+        saveError,
+      );
     }
 
-    await user.save();
-
-    return res.status(200).json({ session, user: buildUserResponse(user, now) });
+    return res.status(200).json({ session, user: buildUserResponse(user, now), reconcile });
   } catch (error) {
     console.error('[checkInSessionController.respondOk] error', error);
     return res.status(500).json({

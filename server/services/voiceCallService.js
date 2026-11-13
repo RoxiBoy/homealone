@@ -47,7 +47,38 @@ const placeEmergencyCall = async (userName, toPhoneNumber, recipientName) => {
   }
 };
 
+const placeEmergencyContactTestCall = async (userName, toPhoneNumber, recipientName) => {
+  const twilioClient = getTwilioClient();
+  const from = getFromNumber();
+
+  if (!twilioClient || !from) {
+    console.log('[voiceCallService] Twilio Voice not configured - skipping contact test call');
+    return { ok: false, reason: 'twilio-not-configured' };
+  }
+
+  try {
+    const response = new twilio.twiml.VoiceResponse();
+    const message =
+      `You have been nominated to be the HomeAlone Emergency Contact of ${userName}. ` +
+      `Please confirm with ${userName} now that you understand that HomeAlone may call, SMS and email you ` +
+      'when HomeAlone has detected unusual inactivity, and that you will attempt to follow the instructions provided at the time. ' +
+      `If you do not agree to be the Emergency Contact for ${userName}, please contact ${userName} and ask them to remove you from their HomeAlone App.`;
+    response.say({ voice: 'alice', language: 'en-US' }, recipientName ? `Hello ${recipientName}. ${message}` : message);
+
+    const call = await twilioClient.calls.create({
+      to: toPhoneNumber,
+      from,
+      twiml: response.toString(),
+    });
+    return { ok: true, sid: call.sid };
+  } catch (err) {
+    console.error(`[voiceCallService] Error placing contact test call: ${err}`);
+    return { ok: false, reason: 'call-error', error: err?.message || String(err) };
+  }
+};
+
 module.exports = {
   placeEmergencyCall,
   buildEmergencyCallTwiml,
+  placeEmergencyContactTestCall,
 };

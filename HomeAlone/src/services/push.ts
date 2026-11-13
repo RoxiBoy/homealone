@@ -3,6 +3,7 @@ import notifee, { AndroidImportance, EventType } from '@notifee/react-native';
 import { Platform } from 'react-native';
 import { apiFetch } from '../config/api';
 import { emitCheckInPush } from './checkInEvents';
+import { markCheckInAlertShown } from './checkInActivityGuard';
 import {
   CHECKIN_NOTIFICATION_ID,
   ensureCheckInChannel,
@@ -135,6 +136,7 @@ export function setupNotificationOpenHandlers() {
     const type = remoteMessage?.data?.type;
     if (type === 'checkin') {
       console.log(`[push] Check-in notification opened app (${source})`, remoteMessage.data);
+      markCheckInAlertShown();
       emitCheckInPush();
     }
   };
@@ -168,6 +170,7 @@ export function setupNotificationOpenHandlers() {
       const alarmRingMs = Number.isFinite(alarmRingSeconds)
         ? alarmRingSeconds * 1000
         : undefined;
+      markCheckInAlertShown();
       // Foreground does not auto-show FCM notifications on Android; show explicit full-screen alert.
       await showFullScreenCheckInAlert(sessionId, { alarmRingMs });
       // Notify CheckInContext so it can fetch the active session and show the in-app
@@ -242,6 +245,7 @@ export function setupNotificationOpenHandlers() {
         const payloadType = detail.notification?.data?.type;
         if (payloadType === 'checkin') {
           notifee.cancelNotification(CHECKIN_NOTIFICATION_ID).catch(() => {});
+          markCheckInAlertShown();
           emitCheckInPush();
         }
       }
@@ -254,6 +258,7 @@ export function setupNotificationOpenHandlers() {
     notifee.getInitialNotification().then((initial: any) => {
       const payloadType = initial?.notification?.data?.type;
       if (payloadType === 'checkin') {
+        markCheckInAlertShown();
         emitCheckInPush();
       }
     });

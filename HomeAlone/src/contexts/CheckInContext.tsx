@@ -3,18 +3,40 @@ import { AppState, AppStateStatus, Linking, ScrollView } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { View, Text, Button, YStack, XStack } from 'tamagui';
 import { useAuth } from './AuthContext';
-import { apiFetch } from '../config/api';
+import { apiFetch, ApiError } from '../config/api';
 import { onCheckInPush } from '../services/checkInEvents';
+import { runAlarmInCallCheck } from '../services/activityResetWorker';
+import {
+  markCheckInAlertShown,
+  setCheckInUiVisible,
+} from '../services/checkInActivityGuard';
 import { clearFullScreenCheckInAlert } from '../services/fullScreenCheckIn';
 import { colors } from '../theme/colors';
 
 const PENDING_CHECKIN_KEY = '@homealone/pendingCheckin';
 const PENDING_CHECKIN_TTL_MS = 300_000; // 5 minutes
+const PENDING_SESSION_POLL_MS = 10_000;
 
 export type CheckInSession = {
   _id: string;
   status: 'pending' | 'ok' | 'emergency' | 'expired';
   responseDeadline: string; // ISO string
+};
+
+type CheckInResolution = {
+  sessionId?: string | null;
+  status?: string;
+  resolutionReason?: string | null;
+  resolvedAt?: string | null;
+};
+
+type ActiveCheckInState = 'none' | 'pending' | 'emergency' | 'resolved';
+
+type ActiveCheckInResponse = {
+  state?: ActiveCheckInState;
+  session: CheckInSession | null;
+  resolution?: CheckInResolution | null;
+  serverTime?: string;
 };
 
 type Friend = {
@@ -35,18 +57,36 @@ const CheckInContext = createContext<CheckInContextValue | undefined>(undefined)
 
 const POLL_APP_STATE = true; // simple hook to re-check when app comes to foreground
 
+function deriveCheckInState(data: ActiveCheckInResponse): ActiveCheckInState {
+  if (data.state) return data.state;
+  if (data.session?.status === 'pending') return 'pending';
+  if (data.session?.status === 'emergency') return 'emergency';
+  if (data.session) return 'resolved';
+  return 'none';
+}
+
+function isAbortOrNetworkError(error: unknown): boolean {
+  const err = error as ApiError;
+  return !err?.status;
+}
+
 export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { token, user } = useAuth();
   const [activeSession, setActiveSession] = useState<CheckInSession | null>(null);
   const [countdownSeconds, setCountdownSeconds] = useState<number | null>(null);
   const [showEmergencyNotice, setShowEmergencyNotice] = useState(false);
+  const [emergencyNoticeUnconfirmed, setEmergencyNoticeUnconfirmed] = useState(false);
   const [showFriendsModal, setShowFriendsModal] = useState(false);
   const [friends, setFriends] = useState<Friend[]>([]);
+  const [activityNotice, setActivityNotice] = useState<string | null>(null);
+  const [respondError, setRespondError] = useState<string | null>(null);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const activeSessionRef = useRef<CheckInSession | null>(null);
   const tokenRef = useRef<string | null>(null);
   const countdownSecondsRef = useRef<number | null>(null);
   const countdownSessionIdRef = useRef<string | null>(null);
+  const alarmCheckSessionIdsRef = useRef<Set<string>>(new Set());
+  const lastResolvedNoticeSessionIdRef = useRef<string | null>(null);
 
   const notificationsSilenced = user?.effectiveDnd ?? user?.dnd ?? false;
 
@@ -63,76 +103,143 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
     countdownSecondsRef.current = countdownSeconds;
   }, [countdownSeconds]);
 
-  const clearTimer = () => {
+  const clearTimer = useCallback(() => {
     if (intervalRef.current) {
       clearInterval(intervalRef.current);
       intervalRef.current = null;
       countdownSessionIdRef.current = null;
       console.log('[CheckInContext] Cleared countdown timer');
     }
-  };
+  }, []);
 
-  const handleTimerExpired = useCallback(async (sessionOverride?: CheckInSession | null) => {
-    console.log('[CheckInContext] ===== TIMER EXPIRED =====');
-    console.log('[CheckInContext] User did not respond to check-in prompt');
-    console.log('[CheckInContext] Escalating to emergency protocol...');
+  const handleResolved = useCallback(
+    (resolution?: CheckInResolution | null) => {
+      const hadPendingSession = activeSessionRef.current?.status === 'pending';
 
-    const currentSession = sessionOverride || activeSessionRef.current;
-    const currentToken = tokenRef.current;
-
-    console.log('[CheckInContext] Current session from ref:', currentSession?._id);
-    console.log('[CheckInContext] Current token from ref:', currentToken ? 'present' : 'missing');
-
-    if (!currentSession) {
-      console.log('[CheckInContext] No active session found in ref');
-      clearFullScreenCheckInAlert();
-      setShowEmergencyNotice(true);
+      activeSessionRef.current = null;
+      setActiveSession(null);
       setCountdownSeconds(null);
-      return;
-    }
-
-    if (!currentToken) {
-      console.log('[CheckInContext] No token available');
+      setShowEmergencyNotice(false);
+      setEmergencyNoticeUnconfirmed(false);
+      setRespondError(null);
       clearFullScreenCheckInAlert();
-      setShowEmergencyNotice(true);
-      setCountdownSeconds(null);
-      return;
-    }
+      clearTimer();
 
-    try {
-      // First, mark the session as emergency and let the backend trigger notifications
-      console.log('[CheckInContext] Calling getActiveSession to trigger server-side escalation');
-      const response = await apiFetch<{ session: CheckInSession | null }>('/checkins/active', {
-        method: 'GET',
-        token: currentToken,
-      });
+      // Only announce an activity resolution when a pending prompt was actually
+      // on screen. An old `ok` session from days ago is still returned by the
+      // API and must not pop a notice on app launch.
+      if (hadPendingSession && resolution?.resolutionReason === 'activity') {
+        const sessionId = resolution.sessionId || null;
+        // The latest resolved session stays in the API response. Show the
+        // notice once, never on every foreground refresh.
+        if (!sessionId || lastResolvedNoticeSessionIdRef.current !== sessionId) {
+          if (sessionId) {
+            lastResolvedNoticeSessionIdRef.current = sessionId;
+          }
+          setActivityNotice('You were active, so this check-in was cancelled.');
+        }
+      }
+    },
+    [clearTimer],
+  );
 
-      console.log('[CheckInContext] Server response:', JSON.stringify(response, null, 2));
+  const handleTimerExpired = useCallback(
+    async (sessionOverride?: CheckInSession | null) => {
+      console.log('[CheckInContext] ===== TIMER EXPIRED =====');
+      console.log('[CheckInContext] User did not respond to check-in prompt');
 
-      if (response.session?.status === 'emergency') {
-        console.log('[CheckInContext] ✅ Session escalated to emergency on server');
-        console.log('[CheckInContext] 📧 SMS and email should have been sent to priority-1 friend');
-        
-        setActiveSession(response.session);
+      const currentSession = sessionOverride || activeSessionRef.current;
+      const currentToken = tokenRef.current;
+
+      console.log('[CheckInContext] Current session from ref:', currentSession?._id);
+      console.log('[CheckInContext] Current token from ref:', currentToken ? 'present' : 'missing');
+
+      if (!currentSession) {
+        // There is no pending session to escalate. Never claim an emergency.
         clearFullScreenCheckInAlert();
-        setShowEmergencyNotice(true);
+        setShowEmergencyNotice(false);
+        setEmergencyNoticeUnconfirmed(false);
         setCountdownSeconds(null);
         clearTimer();
-      } else {
-        console.log('[CheckInContext] Unexpected session status:', response.session?.status);
+        return;
+      }
+
+      if (!currentToken) {
+        console.log('[CheckInContext] No token available');
         clearFullScreenCheckInAlert();
         setShowEmergencyNotice(true);
+        setEmergencyNoticeUnconfirmed(true);
+        setCountdownSeconds(null);
+        clearTimer();
+        return;
+      }
+
+      try {
+        console.log('[CheckInContext] Calling getActiveSession to confirm server state');
+        const response = await apiFetch<ActiveCheckInResponse>('/checkins/active', {
+          method: 'GET',
+          token: currentToken,
+        });
+
+        console.log('[CheckInContext] Server response:', JSON.stringify(response, null, 2));
+        const state = deriveCheckInState(response);
+
+        if (state === 'emergency') {
+          console.log('[CheckInContext] ✅ Session escalated to emergency on server');
+          activeSessionRef.current = response.session;
+          setActiveSession(response.session);
+          markCheckInAlertShown();
+          clearFullScreenCheckInAlert();
+          setShowEmergencyNotice(true);
+          setEmergencyNoticeUnconfirmed(false);
+          setCountdownSeconds(null);
+          clearTimer();
+          return;
+        }
+
+        if (state === 'pending') {
+          // The server has not escalated yet. Keep the prompt visible, but do
+          // not claim that contacts were notified.
+          if (response.session) {
+            activeSessionRef.current = response.session;
+            setActiveSession(response.session);
+          }
+          clearFullScreenCheckInAlert();
+          setShowEmergencyNotice(true);
+          setEmergencyNoticeUnconfirmed(true);
+          setCountdownSeconds(null);
+          clearTimer();
+          return;
+        }
+
+        // The session was resolved (by activity, another device, or the user).
+        // This is the false-alarm path: clear the alarm without showing an
+        // emergency notice.
+        handleResolved(response.resolution);
+      } catch (err) {
+        console.error('[CheckInContext] Error during timer expiration:', err);
+        // We could not confirm with the server. Do not clear silently, but do
+        // not falsely claim that contacts were notified.
+        clearFullScreenCheckInAlert();
+        setShowEmergencyNotice(true);
+        setEmergencyNoticeUnconfirmed(true);
         setCountdownSeconds(null);
         clearTimer();
       }
-    } catch (err) {
-      console.error('[CheckInContext] Error during timer expiration:', err);
-      // Still show the emergency notice even if the API call fails
-      clearFullScreenCheckInAlert();
-      setShowEmergencyNotice(true);
-      setCountdownSeconds(null);
-      clearTimer();
-    }
+    },
+    [clearTimer, handleResolved],
+  );
+
+  const maybeRunAlarmInCallCheck = useCallback((session: CheckInSession) => {
+    if (session.status !== 'pending') return;
+    if (alarmCheckSessionIdsRef.current.has(session._id)) return;
+
+    alarmCheckSessionIdsRef.current.add(session._id);
+    console.log('[CheckInContext] Running alarm-time in-call check for session', session._id);
+
+    runAlarmInCallCheck({ tokenOverride: tokenRef.current || undefined }).catch(error => {
+      console.log('[CheckInContext] Alarm-time in-call check failed', error);
+    });
   }, []);
 
   const fetchActiveSession = useCallback(async () => {
@@ -141,82 +248,123 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
     console.log('[CheckInContext] Fetching active session from server');
 
     try {
-      const data = await apiFetch<{ session: CheckInSession | null }>('/checkins/active', {
+      const data = await apiFetch<ActiveCheckInResponse>('/checkins/active', {
         method: 'GET',
         token,
       });
 
-      if (!data.session) {
-        console.log('[CheckInContext] No active check-in session');
-        activeSessionRef.current = null;
-        setActiveSession(null);
-        setCountdownSeconds(null);
-        setShowEmergencyNotice(false);
-        clearFullScreenCheckInAlert();
-        clearTimer();
+      const state = deriveCheckInState(data);
+
+      if (state === 'none' || state === 'resolved' || !data.session) {
+        console.log('[CheckInContext] No active check-in session', state);
+        handleResolved(data.resolution);
         return;
       }
 
       const session = data.session;
+      const previousSessionId = activeSessionRef.current?._id;
       console.log('[CheckInContext] Active session received', session);
-
 
       setActiveSession(session);
       activeSessionRef.current = session;
+      if (previousSessionId !== session._id) {
+        setRespondError(null);
+      }
 
-      const deadline = new Date(session.responseDeadline).getTime();
-      const now = Date.now();
-      const remainingMs = deadline - now;
-      const remaining = Math.max(0, Math.ceil(remainingMs / 1000));
-
-      if (session.status === 'pending' && remainingMs > 0) {
-        // Guard: if a countdown is already running for this exact session,
-        // don't tear it down and restart — this prevents the modal from
-        // flickering/disappearing when fetchActiveSession is re-triggered
-        // by notification events or AppState changes.
-        if (
-          intervalRef.current &&
-          countdownSessionIdRef.current === session._id &&
-          countdownSecondsRef.current !== null &&
-          countdownSecondsRef.current > 0
-        ) {
-          console.log('[CheckInContext] Countdown already running for session', session._id, '— skipping restart');
-          return;
-        }
-        console.log('[CheckInContext] Starting countdown', remaining, 'seconds');
-        clearTimer();
-        countdownSessionIdRef.current = session._id;
-        setCountdownSeconds(remaining);
-        intervalRef.current = setInterval(() => {
-          setCountdownSeconds(prev => {
-            if (prev === null || prev <= 0) return prev;
-            return prev - 1;
-          });
-        }, 1000);
-      } else if (session.status === 'pending') {
-        console.log('[CheckInContext] Session pending but deadline passed, escalating immediately');
-        clearTimer();
-        handleTimerExpired(session);
-      } else if (session.status === 'emergency') {
+      if (state === 'emergency' || session.status === 'emergency') {
         console.log('[CheckInContext] Session already in emergency state');
+        markCheckInAlertShown();
         setCountdownSeconds(null);
         setShowEmergencyNotice(true);
+        setEmergencyNoticeUnconfirmed(false);
         clearTimer();
-      } else {
-        setCountdownSeconds(null);
-        clearTimer();
+        return;
       }
+
+      if (state === 'pending' || session.status === 'pending') {
+        markCheckInAlertShown();
+        maybeRunAlarmInCallCheck(session);
+
+        const deadline = new Date(session.responseDeadline).getTime();
+        const now = Date.now();
+        const remainingMs = deadline - now;
+        const remaining = Math.max(0, Math.ceil(remainingMs / 1000));
+
+        if (remainingMs > 0) {
+          // Guard: if a countdown is already running for this exact session,
+          // don't tear it down and restart — this prevents the modal from
+          // flickering/disappearing when fetchActiveSession is re-triggered
+          // by notification events or AppState changes.
+          if (
+            intervalRef.current &&
+            countdownSessionIdRef.current === session._id &&
+            countdownSecondsRef.current !== null &&
+            countdownSecondsRef.current > 0
+          ) {
+            console.log(
+              '[CheckInContext] Countdown already running for session',
+              session._id,
+              '— skipping restart',
+            );
+            return;
+          }
+
+          console.log('[CheckInContext] Starting countdown', remaining, 'seconds');
+          clearTimer();
+          countdownSessionIdRef.current = session._id;
+          setCountdownSeconds(remaining);
+          intervalRef.current = setInterval(() => {
+            setCountdownSeconds(prev => {
+              if (prev === null || prev <= 0) return prev;
+              return prev - 1;
+            });
+          }, 1000);
+        } else {
+          console.log('[CheckInContext] Session pending but deadline passed, escalating immediately');
+          clearTimer();
+          handleTimerExpired(session);
+        }
+        return;
+      }
+
+      // Unknown/legacy status: treat as resolved, not as an emergency.
+      handleResolved(null);
     } catch (e) {
       console.log('[CheckInContext] Error fetching active session', e);
     }
-  }, [token, handleTimerExpired]);
+  }, [token, handleResolved, handleTimerExpired, maybeRunAlarmInCallCheck, clearTimer]);
 
   // When the local countdown reaches 0, escalate immediately.
   useEffect(() => {
     if (countdownSeconds !== 0) return;
     clearTimer();
     handleTimerExpired();
-  }, [countdownSeconds, handleTimerExpired]);
+  }, [countdownSeconds, handleTimerExpired, clearTimer]);
+
+  // While a pending check-in is open, poll the server so an activity-resolved
+  // session dismisses the alarm promptly even if no push arrives.
+  useEffect(() => {
+    if (!token || activeSession?.status !== 'pending') return;
+
+    const id = setInterval(() => {
+      fetchActiveSession();
+    }, PENDING_SESSION_POLL_MS);
+
+    return () => clearInterval(id);
+  }, [token, activeSession?._id, activeSession?.status, fetchActiveSession]);
+
+  // Keep the foreground activity watcher quiet while the alarm UI is visible.
+  useEffect(() => {
+    const visible = !!activeSession || showEmergencyNotice || showFriendsModal;
+    setCheckInUiVisible(visible);
+    return () => setCheckInUiVisible(false);
+  }, [activeSession, showEmergencyNotice, showFriendsModal]);
+
+  useEffect(() => {
+    if (!activityNotice) return;
+    const timer = setTimeout(() => setActivityNotice(null), 6000);
+    return () => clearTimeout(timer);
+  }, [activityNotice]);
 
   const checkPendingCheckin = useCallback(async (): Promise<boolean> => {
     try {
@@ -241,6 +389,10 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setActiveSession(null);
       setCountdownSeconds(null);
       setShowEmergencyNotice(false);
+      setEmergencyNoticeUnconfirmed(false);
+      setShowFriendsModal(false);
+      setActivityNotice(null);
+      setRespondError(null);
       clearTimer();
       return;
     }
@@ -251,7 +403,7 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
     // This handles the cold-start case where the app was launched by a
     // full-screen notification intent and the session may already exist.
     checkPendingCheckin();
-  }, [token, fetchActiveSession]);
+  }, [token, fetchActiveSession, checkPendingCheckin, clearTimer]);
 
   useEffect(() => {
     if (!POLL_APP_STATE || !token) return;
@@ -270,7 +422,7 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     const sub = AppState.addEventListener('change', onChange);
     return () => sub.remove();
-  }, [token, fetchActiveSession]);
+  }, [token, fetchActiveSession, checkPendingCheckin]);
 
   // When a check-in FCM push is received while the app is in the foreground,
   // push.ts will emit an event. Listen for it and refresh the active session
@@ -295,6 +447,8 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const handleRespondOk = async () => {
     if (!token || !activeSession) return;
 
+    setRespondError(null);
+
     try {
       console.log('[CheckInContext] Sending OK response for session', activeSession._id);
       await apiFetch(`/checkins/${activeSession._id}/ok`, {
@@ -302,14 +456,24 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
         token,
       });
       console.log('[CheckInContext] OK response acknowledged by server');
+      handleResolved(null);
     } catch (e) {
-      console.log('[CheckInContext] Error sending OK response', e);
-    } finally {
-      clearFullScreenCheckInAlert();
-      setActiveSession(null);
-      setCountdownSeconds(null);
-      setShowEmergencyNotice(false);
-      clearTimer();
+      const error = e as ApiError;
+      console.log('[CheckInContext] Error sending OK response', error, 'status', error?.status);
+
+      if (error?.status === 409) {
+        // Another process (activity, another device, or the scheduler) already
+        // moved the session. Let the server tell us the current state.
+        await fetchActiveSession();
+        return;
+      }
+
+      if (isAbortOrNetworkError(e)) {
+        setRespondError('Could not reach HomeAlone. Check your connection and try again.');
+      } else {
+        setRespondError('Could not confirm your status. Please try again.');
+      }
+      // Keep the prompt and alarm visible so the user can retry.
     }
   };
 
@@ -363,9 +527,7 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (!token || !activeSession) {
       clearFullScreenCheckInAlert();
       setShowFriendsModal(false);
-      setActiveSession(null);
-      setCountdownSeconds(null);
-      clearTimer();
+      handleResolved(null);
       return;
     }
 
@@ -377,24 +539,37 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
       console.log('[CheckInContext] Session marked as OK, timer reset');
     } catch (e) {
-      console.log('[CheckInContext] Error marking session as OK:', e);
-    } finally {
-      clearFullScreenCheckInAlert();
-      setShowFriendsModal(false);
-      setActiveSession(null);
-      setCountdownSeconds(null);
-      setShowEmergencyNotice(false);
-      clearTimer();
+      const error = e as ApiError;
+      console.log('[CheckInContext] Error marking session as OK:', error, 'status', error?.status);
+
+      if (error?.status === 409) {
+        // The session was already escalated. Clear the user-level emergency
+        // state so the user can acknowledge they are safe.
+        try {
+          await apiFetch('/users/check-in-status', {
+            method: 'POST',
+            token,
+            body: JSON.stringify({ status: 'ok' }),
+          });
+        } catch (statusError) {
+          console.log('[CheckInContext] Error clearing emergency status', statusError);
+        }
+      } else {
+        setRespondError('Could not reach HomeAlone. Check your connection and try again.');
+        return;
+      }
     }
+
+    clearFullScreenCheckInAlert();
+    setShowFriendsModal(false);
+    handleResolved(null);
   };
 
   const handleClearEmergency = async () => {
     if (!token) {
       clearFullScreenCheckInAlert();
       setShowEmergencyNotice(false);
-      setActiveSession(null);
-      setCountdownSeconds(null);
-      clearTimer();
+      handleResolved(null);
       return;
     }
 
@@ -410,9 +585,7 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
     } finally {
       clearFullScreenCheckInAlert();
       setShowEmergencyNotice(false);
-      setActiveSession(null);
-      setCountdownSeconds(null);
-      clearTimer();
+      handleResolved(null);
     }
   };
 
@@ -430,6 +603,31 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
   return (
     <CheckInContext.Provider value={value}>
       {children}
+
+      {/* Brief, non-blocking activity notice. Only shown when activity
+          resolved a pending check-in, never for routine postponement. */}
+      {activityNotice && (
+        <View
+          position="absolute"
+          top={40}
+          left={16}
+          right={16}
+          pointerEvents="none"
+          zIndex={1000}
+        >
+          <YStack
+            padding={12}
+            backgroundColor={colors.bg.card}
+            borderRadius={12}
+            borderWidth={1}
+            borderColor={colors.border}
+          >
+            <Text fontSize={15} lineHeight={21} textAlign="center" color={colors.text.primary}>
+              {activityNotice}
+            </Text>
+          </YStack>
+        </View>
+      )}
 
       {/* Full-screen check-in alert */}
       {showCheckInPrompt && countdownSeconds !== null && (
@@ -496,6 +694,12 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 </Text>
               </Button>
             </YStack>
+
+            {respondError && (
+              <Text fontSize={14} lineHeight={20} textAlign="center" color={colors.accent.danger}>
+                {respondError}
+              </Text>
+            )}
           </YStack>
         </View>
       )}
@@ -552,9 +756,6 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
                                 {friend.name}
                               </Text>
                               <Text fontSize={15} color={colors.text.secondary}>
-                                Priority {friend.priority}
-                              </Text>
-                              <Text fontSize={15} color={colors.text.secondary}>
                                 {friend.countryCode || ''}{friend.phone}
                               </Text>
                             </YStack>
@@ -577,6 +778,12 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 </YStack>
               </ScrollView>
             </View>
+
+            {respondError && (
+              <Text fontSize={14} lineHeight={20} textAlign="center" color={colors.accent.danger} marginTop={8}>
+                {respondError}
+              </Text>
+            )}
 
             <Button
               height={52}
@@ -614,11 +821,12 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
             borderRadius={8}
           >
             <Text fontSize={26} fontWeight="900" textAlign="center" color={colors.accent.danger}>
-              Emergency Alert Sent
+              {emergencyNoticeUnconfirmed ? 'Status Unconfirmed' : 'Emergency Alert Sent'}
             </Text>
             <Text fontSize={18} lineHeight={25} color={colors.text.secondary} textAlign="center">
-              Your emergency contact has been notified via SMS and email (if provided). 
-              They should reach out to you soon.
+              {emergencyNoticeUnconfirmed
+                ? 'HomeAlone could not confirm your status with the server. Your emergency contact may still be notified automatically. Check your connection or call your contact.'
+                : 'Your emergency contact has been notified via SMS and email (if provided). They should reach out to you soon.'}
             </Text>
 
             <Button

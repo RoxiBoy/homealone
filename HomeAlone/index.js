@@ -4,7 +4,7 @@
 
 import { AppRegistry } from 'react-native';
 import messaging from '@react-native-firebase/messaging';
-import notifee, { EventType } from '@notifee/react-native';
+import notifee, { AndroidImportance, EventType } from '@notifee/react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import BackgroundFetch from 'react-native-background-fetch';
 import App from './App';
@@ -16,6 +16,35 @@ import {
 import { activityResetHeadlessTask } from './src/services/activityResetWorker';
 
 const PENDING_CHECKIN_KEY = '@homealone/pendingCheckin';
+const REMINDER_CHANNEL_ID = 'reminder-alerts';
+
+async function displayReminderNotification(data = {}) {
+  try {
+    await notifee.createChannel({
+      id: REMINDER_CHANNEL_ID,
+      name: 'Reminder Alerts',
+      description: 'Medication and appointment reminders',
+      importance: AndroidImportance.DEFAULT,
+    });
+
+    await notifee.displayNotification({
+      title: typeof data.title === 'string' ? data.title : 'Reminder',
+      body: typeof data.body === 'string' ? data.body : '',
+      data: {
+        type: 'reminder',
+        reminderType: data.reminderType || '',
+        context: data.context || '',
+      },
+      android: {
+        channelId: REMINDER_CHANNEL_ID,
+        smallIcon: 'ic_notification',
+        pressAction: { id: 'default' },
+      },
+    });
+  } catch (error) {
+    console.log('[index][bg-message] failed to display reminder notification', error);
+  }
+}
 
 messaging().setBackgroundMessageHandler(async remoteMessage => {
   const type = remoteMessage?.data?.type;
@@ -38,6 +67,12 @@ messaging().setBackgroundMessageHandler(async remoteMessage => {
       : undefined;
     await showFullScreenCheckInAlert(remoteMessage?.data?.sessionId, { alarmRingMs });
     console.log('[index][bg-message] local full-screen check-in alert displayed');
+    return;
+  }
+
+  if (type === 'reminder') {
+    await displayReminderNotification(remoteMessage?.data || {});
+    console.log('[index][bg-message] local reminder notification displayed');
   }
 });
 

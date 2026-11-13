@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { Animated, Modal, Text, TouchableOpacity, TouchableWithoutFeedback, View } from 'react-native';
+import { Animated, Modal, Text, TouchableOpacity, TouchableWithoutFeedback } from 'react-native';
 import { YStack } from 'tamagui';
 import { colors } from '../../theme/colors';
 
@@ -17,7 +17,6 @@ const MENU_ITEMS: MenuItem[] = [
   { key: 'services', label: 'Services', icon: '\uD83D\uDEE0' },
   { key: 'products', label: 'Products', icon: '\uD83D\uDCE6' },
   { key: 'reminders', label: 'Reminders', icon: '\u23F0' },
-  { key: 'test', label: 'Test', icon: '~' },
 ];
 
 type HamburgerMenuProps = {

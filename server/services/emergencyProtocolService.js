@@ -10,6 +10,8 @@ const {
   hasActiveSubscription,
 } = require('./subscriptionAccessService');
 const { isMonitoringSessionActive } = require('./authSessionService');
+const { getEffectiveDndState } = require('./sleepWindowService');
+const { armCheckInWindowRespectingSleep } = require('./checkInWindowService');
 async function initiateEmergencyProtocol({
   sessionId,
   userId,
@@ -124,6 +126,32 @@ async function initiateEmergencyProtocol({
     };
   }
 
+  const effectiveDnd = getEffectiveDndState(user, now);
+  if (effectiveDnd.effectiveDnd) {
+    session.status = 'expired';
+    session.resolutionReason =
+      effectiveDnd.dndReason === 'sleep' ? 'sleep_window' : 'suppressed';
+    session.resolvedAt = now;
+    await session.save();
+
+    user.checkInStatus = 'ok';
+    if (effectiveDnd.dndReason === 'sleep') {
+      armCheckInWindowRespectingSleep(user, now);
+    } else {
+      user.nextCheckInAt = null;
+      user.checkInHardDeadlineAt = null;
+    }
+    await user.save();
+    console.log(`${logPrefix} stopped before notifications reason=dnd-${effectiveDnd.dndReason}`);
+    return {
+      ok: true,
+      escalated: false,
+      session,
+      user,
+      reason: `dnd-${effectiveDnd.dndReason}`,
+    };
+  }
+
   const priorityFriend = await Friend.findOne({
     user: userId,
     priority: 1,
@@ -146,6 +174,57 @@ async function initiateEmergencyProtocol({
 
   user.checkInStatus = 'emergency';
   await user.save();
+
+  // Re-read immediately before contacting anyone. DND, account eligibility,
+  // or the authenticated session can change while the contact is being loaded.
+  const notificationUser = await User.findById(userId).exec();
+  const latestDndState = notificationUser
+    ? getEffectiveDndState(notificationUser, new Date())
+    : { effectiveDnd: false, dndReason: null };
+  const notificationNow = new Date();
+  const suppressionReason = !notificationUser
+    ? 'user-not-found'
+    : !isMonitoringSessionActive(notificationUser, notificationNow)
+      ? (notificationUser.loggedOutAt ? 'user_logout' : 'token_expired')
+      : !hasActiveSubscription(notificationUser, notificationNow)
+        ? 'suppressed'
+        : latestDndState.effectiveDnd
+          ? (latestDndState.dndReason === 'sleep' ? 'sleep_window' : 'suppressed')
+          : null;
+
+  if (suppressionReason) {
+    session.status = 'expired';
+    session.resolutionReason = suppressionReason;
+    session.resolvedAt = notificationNow;
+    await session.save();
+
+    if (notificationUser) {
+      notificationUser.checkInStatus = 'ok';
+      if (suppressionReason === 'token_expired' || suppressionReason === 'user_logout' || suppressionReason === 'suppressed') {
+        clearCheckInSchedule(notificationUser);
+        if (suppressionReason === 'token_expired' || suppressionReason === 'user_logout') {
+          notificationUser.fcmToken = null;
+        }
+      } else if (latestDndState.dndReason === 'sleep') {
+        armCheckInWindowRespectingSleep(notificationUser, notificationNow);
+      } else {
+        notificationUser.nextCheckInAt = null;
+        notificationUser.checkInHardDeadlineAt = null;
+      }
+      await notificationUser.save();
+    }
+
+    console.log(`${logPrefix} stopped before notifications reason=${suppressionReason}`);
+    return {
+      ok: true,
+      escalated: false,
+      session,
+      user: notificationUser,
+      reason: suppressionReason,
+    };
+  }
+
+  user = notificationUser;
 
   const userName = user.name || user.username || 'HomeAlone user';
   const fullPhoneNumber = `${priorityFriend.countryCode || ''}${priorityFriend.phone}`;

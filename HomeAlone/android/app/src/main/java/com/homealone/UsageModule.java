@@ -1,17 +1,27 @@
 package com.homealone;
 
+import android.Manifest;
 import android.app.AppOpsManager;
 import android.app.usage.UsageEvents;
 import android.app.usage.UsageStats;
 import android.app.usage.UsageStatsManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.media.AudioManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Process;
 import android.provider.Settings;
+import android.telephony.PhoneStateListener;
+import android.telephony.TelephonyCallback;
+import android.telephony.TelephonyManager;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
+import androidx.core.content.ContextCompat;
 
 import com.facebook.react.bridge.Arguments;
 import com.facebook.react.bridge.Promise;
@@ -21,18 +31,44 @@ import com.facebook.react.bridge.ReactMethod;
 import com.facebook.react.bridge.WritableArray;
 import com.facebook.react.bridge.WritableMap;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 public class UsageModule extends ReactContextBaseJavaModule {
   private static final String MODULE_NAME = "UsageModule";
   private static final String TAG = "UsageModule";
   private static final long LOOKBACK_MS = 24L * 60L * 60L * 1000L;
 
+  private static final String CALL_PREFS = "homealone_call_state";
+  private static final String CALL_EVENTS_KEY = "events";
+  private static final long CALL_EVENT_TTL_MS = 24L * 60L * 60L * 1000L;
+  private static final int MAX_CALL_EVENTS = 10;
+
+  private final Object callEventLock = new Object();
+  private TelephonyManager telephonyManager;
+  private Object telephonyCallback;
+  private PhoneStateListener phoneStateListener;
+  private boolean callListenerPending = false;
+  private boolean callListenerRegistered = false;
+  private int lastCallState = TelephonyManager.CALL_STATE_IDLE;
+
   public UsageModule(ReactApplicationContext reactContext) {
     super(reactContext);
+    // Best effort at startup. If permission has not been granted yet this is a
+    // no-op; the public methods re-check and register later.
+    ensureCallStateListener();
+  }
+
+  @Override
+  public void invalidate() {
+    unregisterCallStateListener();
+    super.invalidate();
   }
 
   @NonNull
@@ -279,6 +315,246 @@ public class UsageModule extends ReactContextBaseJavaModule {
       Log.e(TAG, "getRecentForegroundUsage failed", e);
       promise.reject("USAGE_QUERY_FAILED", e);
     }
+  }
+
+  @ReactMethod
+  public void getCurrentCallState(Promise promise) {
+    try {
+      ensureCallStateListener();
+
+      int state = TelephonyManager.CALL_STATE_IDLE;
+      if (hasCallStatePermission()) {
+        if (telephonyManager == null) {
+          telephonyManager =
+            (TelephonyManager) getReactApplicationContext().getSystemService(Context.TELEPHONY_SERVICE);
+        }
+        if (telephonyManager != null) {
+          state = telephonyManager.getCallState();
+        }
+      }
+
+      AudioManager audioManager =
+        (AudioManager) getReactApplicationContext().getSystemService(Context.AUDIO_SERVICE);
+      int mode = audioManager != null ? audioManager.getMode() : AudioManager.MODE_NORMAL;
+
+      String stateValue = "idle";
+      if (state == TelephonyManager.CALL_STATE_RINGING) {
+        stateValue = "ringing";
+      } else if (state == TelephonyManager.CALL_STATE_OFFHOOK) {
+        stateValue = "offhook";
+      }
+
+      String modeValue = "normal";
+      if (mode == AudioManager.MODE_IN_CALL) {
+        modeValue = "in_call";
+      } else if (mode == AudioManager.MODE_IN_COMMUNICATION) {
+        modeValue = "in_communication";
+      } else if (mode == AudioManager.MODE_RINGTONE) {
+        modeValue = "ringtone";
+      }
+
+      WritableMap map = Arguments.createMap();
+      map.putString("state", stateValue);
+      map.putString("mode", modeValue);
+      Log.d(TAG, "getCurrentCallState -> state=" + stateValue + " mode=" + modeValue);
+      promise.resolve(map);
+    } catch (Exception e) {
+      Log.e(TAG, "getCurrentCallState failed", e);
+      promise.reject("CALL_STATE_QUERY_FAILED", e);
+    }
+  }
+
+  @ReactMethod
+  public void consumeCallEvents(Promise promise) {
+    try {
+      ensureCallStateListener();
+      long now = System.currentTimeMillis();
+      WritableArray result = Arguments.createArray();
+
+      synchronized (callEventLock) {
+        JSONArray stored = readStoredCallEvents();
+        for (int i = 0; i < stored.length(); i += 1) {
+          JSONObject entry = stored.optJSONObject(i);
+          if (entry == null) continue;
+
+          long eventAt = entry.optLong("eventAt", 0L);
+          if (eventAt <= 0L || now - eventAt > CALL_EVENT_TTL_MS) {
+            continue;
+          }
+
+          WritableMap map = Arguments.createMap();
+          map.putString("eventId", entry.optString("eventId", ""));
+          map.putDouble("eventAt", eventAt);
+          map.putString("kind", entry.optString("kind", "answered"));
+          result.pushMap(map);
+        }
+
+        getCallPrefs().edit().remove(CALL_EVENTS_KEY).apply();
+      }
+
+      Log.d(TAG, "consumeCallEvents -> count=" + result.size());
+      promise.resolve(result);
+    } catch (Exception e) {
+      Log.e(TAG, "consumeCallEvents failed", e);
+      promise.reject("CALL_EVENTS_QUERY_FAILED", e);
+    }
+  }
+
+  private void ensureCallStateListener() {
+    synchronized (this) {
+      if (callListenerPending || callListenerRegistered) {
+        return;
+      }
+
+      if (!hasCallStatePermission()) {
+        return;
+      }
+
+      final Context context = getReactApplicationContext();
+      telephonyManager = (TelephonyManager) context.getSystemService(Context.TELEPHONY_SERVICE);
+      if (telephonyManager == null) {
+        return;
+      }
+
+      callListenerPending = true;
+
+      // PhoneStateListener (API < 31) must be created on a thread with a
+      // Looper. Post to the main thread so this works on API 24-28 too.
+      new Handler(Looper.getMainLooper()).post(() -> {
+        try {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // TelephonyCallback is a base class; the listener methods live on
+            // its nested interfaces.
+            class CallStateCallback extends TelephonyCallback
+              implements TelephonyCallback.CallStateListener {
+              @Override
+              public void onCallStateChanged(int state) {
+                handleCallStateChanged(state);
+              }
+            }
+
+            CallStateCallback callback = new CallStateCallback();
+            telephonyCallback = callback;
+            telephonyManager.registerTelephonyCallback(
+              ContextCompat.getMainExecutor(context),
+              callback
+            );
+          } else {
+            // Posted on the main thread, so the no-arg constructor binds to
+            // the main Looper on every supported API level.
+            phoneStateListener = new PhoneStateListener() {
+              @Override
+              public void onCallStateChanged(int state, String phoneNumber) {
+                handleCallStateChanged(state);
+              }
+            };
+            telephonyManager.listen(phoneStateListener, PhoneStateListener.LISTEN_CALL_STATE);
+          }
+
+          lastCallState = telephonyManager.getCallState();
+          callListenerRegistered = true;
+          Log.d(TAG, "call-state listener registered");
+        } catch (Exception e) {
+          Log.e(TAG, "call-state listener registration failed", e);
+        } finally {
+          callListenerPending = false;
+        }
+      });
+    }
+  }
+
+  private synchronized void unregisterCallStateListener() {
+    try {
+      if (telephonyManager != null) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && telephonyCallback != null) {
+          telephonyManager.unregisterTelephonyCallback((TelephonyCallback) telephonyCallback);
+        } else if (phoneStateListener != null) {
+          telephonyManager.listen(phoneStateListener, PhoneStateListener.LISTEN_NONE);
+        }
+      }
+    } catch (Exception e) {
+      Log.e(TAG, "call-state listener unregister failed", e);
+    }
+
+    telephonyCallback = null;
+    phoneStateListener = null;
+    callListenerRegistered = false;
+    callListenerPending = false;
+  }
+
+  private void handleCallStateChanged(int state) {
+    int previous = lastCallState;
+    lastCallState = state;
+
+    if (state != TelephonyManager.CALL_STATE_OFFHOOK || previous == TelephonyManager.CALL_STATE_OFFHOOK) {
+      return;
+    }
+
+    // RINGING -> OFFHOOK is an answered incoming call. IDLE -> OFFHOOK is an
+    // outgoing call. Any other transition into OFFHOOK is still real activity.
+    String kind = previous == TelephonyManager.CALL_STATE_RINGING ? "answered" : "outgoing";
+    persistCallEvent(kind);
+    Log.d(TAG, "call activity recorded kind=" + kind + " previous=" + previous);
+  }
+
+  private void persistCallEvent(String kind) {
+    long now = System.currentTimeMillis();
+
+    synchronized (callEventLock) {
+      try {
+        JSONArray stored = readStoredCallEvents();
+        JSONArray next = new JSONArray();
+
+        for (int i = 0; i < stored.length(); i += 1) {
+          JSONObject entry = stored.optJSONObject(i);
+          if (entry == null) continue;
+          long eventAt = entry.optLong("eventAt", 0L);
+          if (eventAt > 0L && now - eventAt <= CALL_EVENT_TTL_MS) {
+            next.put(entry);
+          }
+        }
+
+        JSONObject event = new JSONObject();
+        event.put("eventId", "call-" + now + "-" + kind + "-" + UUID.randomUUID().toString().substring(0, 8));
+        event.put("eventAt", now);
+        event.put("kind", kind);
+        next.put(event);
+
+        JSONArray capped = new JSONArray();
+        int start = Math.max(0, next.length() - MAX_CALL_EVENTS);
+        for (int i = start; i < next.length(); i += 1) {
+          JSONObject entry = next.optJSONObject(i);
+          if (entry != null) capped.put(entry);
+        }
+
+        getCallPrefs().edit().putString(CALL_EVENTS_KEY, capped.toString()).apply();
+      } catch (Exception e) {
+        Log.e(TAG, "persistCallEvent failed", e);
+      }
+    }
+  }
+
+  private JSONArray readStoredCallEvents() {
+    try {
+      String raw = getCallPrefs().getString(CALL_EVENTS_KEY, "[]");
+      return new JSONArray(raw == null ? "[]" : raw);
+    } catch (Exception e) {
+      Log.e(TAG, "readStoredCallEvents failed", e);
+      return new JSONArray();
+    }
+  }
+
+  private SharedPreferences getCallPrefs() {
+    return getReactApplicationContext().getSharedPreferences(CALL_PREFS, Context.MODE_PRIVATE);
+  }
+
+  private boolean hasCallStatePermission() {
+    return (
+      ContextCompat.checkSelfPermission(
+        getReactApplicationContext(),
+        Manifest.permission.READ_PHONE_STATE
+      ) == PackageManager.PERMISSION_GRANTED
+    );
   }
 
   private boolean hasUsageStatsPermission() {

@@ -1,13 +1,14 @@
 import React, { useState } from 'react';
-import { View, Text, Input, Button, YStack } from 'tamagui';
+import { View, Text, Input, Button, YStack, XStack } from 'tamagui';
 import { useAuth } from '../../contexts/AuthContext';
 import { colors } from '../../theme/colors';
 
 export type LoginScreenProps = {
   onSwitchToRegister: () => void;
+  onForgotPassword: () => void;
 };
 
-const LoginScreen: React.FC<LoginScreenProps> = ({ onSwitchToRegister }) => {
+const LoginScreen: React.FC<LoginScreenProps> = ({ onSwitchToRegister, onForgotPassword }) => {
   const { login, loading } = useAuth();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -52,10 +53,13 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onSwitchToRegister }) => {
         ) : null}
 
         <Input
-          placeholder="Username"
+          placeholder="Email / user ID"
           value={username}
           onChangeText={setUsername}
           autoCapitalize="none"
+          autoCorrect={false}
+          keyboardType="email-address"
+          textContentType="username"
           color={colors.text.primary}
           placeholderTextColor={colors.text.tertiary}
           height={58}
@@ -84,6 +88,14 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onSwitchToRegister }) => {
           paddingHorizontal={16}
           backgroundColor={colors.bg.card}
         />
+
+        <XStack justifyContent="flex-end">
+          <Button chromeless paddingHorizontal={0} onPress={onForgotPassword}>
+            <Text fontSize={14} fontWeight="700" color={colors.primary.base}>
+              Forgot password?
+            </Text>
+          </Button>
+        </XStack>
 
         <Button
           height={58}

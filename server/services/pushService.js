@@ -77,7 +77,7 @@ async function sendCheckInNotification(user, session) {
         direct_boot_ok: true,
         collapse_key: 'homealone-checkin',
         // notification: {
-        //   channel_id: 'checkin-alerts-alarm-v4',
+        //   channel_id: 'checkin-alerts-alarm-v5',
         //   sound: 'alarm',
         //   visibility: 'PUBLIC',
         //   notification_priority: 'PRIORITY_MAX',
@@ -180,7 +180,7 @@ async function sendTestNotification(user) {
       android: {
         priority: 'HIGH',
         notification: {
-          channel_id: 'checkin-alerts-alarm-v4',
+          channel_id: 'checkin-alerts-alarm-v5',
           sound: 'alarm',
           visibility: 'PUBLIC',
           notification_priority: 'PRIORITY_MAX',

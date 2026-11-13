@@ -26,10 +26,6 @@ type ReminderFormProps = {
   onDelete?: () => void;
 };
 
-const TIME_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
-
-const isValidTime = (t: string) => TIME_REGEX.test(t);
-
 export const defaultFormValues = (type: 'Medicine' | 'Checkup' = 'Medicine'): ReminderFormValues => ({
   title: '',
   type,

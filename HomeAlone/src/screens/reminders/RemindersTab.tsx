@@ -40,6 +40,8 @@ const formatDate = (dateStr: string) => {
   }
 };
 
+const TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
+
 const formatTimesList = (times: string[]) => {
   return times
     .filter(t => t.trim())
@@ -66,12 +68,7 @@ const RemindersTab: React.FC = () => {
   const [editingId, setEditingId] = useState<string | undefined>(undefined);
   const [form, setForm] = useState<ReminderFormValues>(defaultFormValues('Medicine'));
 
-  useEffect(() => {
-    if (!token) return;
-    loadReminders();
-  }, [token]);
-
-  const loadReminders = async () => {
+  const loadReminders = useCallback(async () => {
     if (!token) return;
     setLoading(true);
     try {
@@ -82,7 +79,12 @@ const RemindersTab: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  };
+  }, [token]);
+
+  useEffect(() => {
+    if (!token) return;
+    loadReminders();
+  }, [token, loadReminders]);
 
   const startNew = useCallback(() => {
     setEditingId(undefined);
@@ -123,9 +125,13 @@ const RemindersTab: React.FC = () => {
     }
 
     if (isMedicine) {
-      const validTimes = form.times.filter(t => t.trim());
+      const validTimes = form.times.map(t => t.trim()).filter(Boolean);
       if (validTimes.length === 0) {
         Alert.alert('Validation', 'At least one time is required for medication reminders.');
+        return;
+      }
+      if (validTimes.some(t => !TIME_PATTERN.test(t))) {
+        Alert.alert('Validation', 'Use 24-hour HH:mm time, for example 08:00 or 20:30.');
         return;
       }
     } else {
@@ -135,6 +141,10 @@ const RemindersTab: React.FC = () => {
       }
       if (!form.time.trim()) {
         Alert.alert('Validation', 'Time is required for appointment reminders.');
+        return;
+      }
+      if (!TIME_PATTERN.test(form.time.trim())) {
+        Alert.alert('Validation', 'Use 24-hour HH:mm time, for example 14:30.');
         return;
       }
     }
@@ -151,7 +161,7 @@ const RemindersTab: React.FC = () => {
 
       if (isMedicine) {
         payload.dosage = form.dosage.trim() || undefined;
-        payload.times = form.times.filter(t => t.trim());
+        payload.times = form.times.map(t => t.trim()).filter(Boolean);
       } else {
         payload.time = form.time.trim();
         payload.date = form.date.trim();

@@ -28,6 +28,8 @@ app.use('/api/payments/webhook', express.raw({ type: 'application/json' }));
 app.use(express.json());
 app.use('/api/auth/login', authRateLimiter);
 app.use('/api/auth/register', authRateLimiter);
+app.use('/api/auth/password-reset/request', authRateLimiter);
+app.use('/api/auth/password-reset/confirm', authRateLimiter);
 app.use('/api', apiRateLimiter);
 
 // Routes

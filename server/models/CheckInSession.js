@@ -19,6 +19,7 @@ const checkInSessionSchema = new mongoose.Schema(
         'ok',
         'manual_emergency',
         'timeout_emergency',
+        'activity',
         'activity_reset',
         'sleep_window',
         'suppressed',
@@ -33,6 +34,15 @@ const checkInSessionSchema = new mongoose.Schema(
     },
     resolvedAt: {
       type: Date,
+    },
+    // Evidence that resolved a pending session without a user tap.
+    activityAt: {
+      type: Date,
+      default: null,
+    },
+    activitySource: {
+      type: String,
+      default: null,
     },
   },
   {

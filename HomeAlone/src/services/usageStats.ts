@@ -1,10 +1,24 @@
 import { NativeModules, Platform } from 'react-native';
 
-type UsageSnapshot = {
+export type UsageSnapshot = {
   packageName: string;
   lastTimeUsed: number;
   totalTimeInForeground: number;
   hasUsageAccess: boolean;
+};
+
+export type CallState = 'idle' | 'ringing' | 'offhook';
+export type CallMode = 'in_call' | 'in_communication' | 'ringtone' | 'normal';
+
+export type CallStateSnapshot = {
+  state: CallState;
+  mode: CallMode;
+};
+
+export type CallEvent = {
+  eventId: string;
+  eventAt: number;
+  kind: 'answered' | 'outgoing';
 };
 
 type UsageNativeModule = {
@@ -13,6 +27,8 @@ type UsageNativeModule = {
   getMostRecentForegroundUsage: () => Promise<UsageSnapshot>;
   getRecentForegroundUsage: (limit: number) => Promise<UsageSnapshot[]>;
   getForegroundUsageWithTime: () => Promise<UsageSnapshot>;
+  getCurrentCallState: () => Promise<CallStateSnapshot>;
+  consumeCallEvents: () => Promise<CallEvent[]>;
 };
 
 const usageModule: UsageNativeModule | null =
@@ -92,14 +108,40 @@ export async function getForegroundUsageWithTime(): Promise<UsageSnapshot | null
   }
 }
 
+export async function getCurrentCallState(): Promise<CallStateSnapshot | null> {
+  if (!usageModule?.getCurrentCallState) return null;
+  try {
+    const snapshot = await usageModule.getCurrentCallState();
+    console.log('[usageStats] callState', JSON.stringify(snapshot || {}));
+    return snapshot;
+  } catch (error) {
+    console.log('[usageStats] getCurrentCallState failed', error);
+    return null;
+  }
+}
+
+export async function consumeCallEvents(): Promise<CallEvent[]> {
+  if (!usageModule?.consumeCallEvents) return [];
+  try {
+    const events = await usageModule.consumeCallEvents();
+    if (Array.isArray(events) && events.length > 0) {
+      console.log('[usageStats] callEvents', JSON.stringify(events));
+    }
+    return Array.isArray(events) ? events : [];
+  } catch (error) {
+    console.log('[usageStats] consumeCallEvents failed', error);
+    return [];
+  }
+}
+
 export async function isDeviceActiveFromUsage(thresholdMs: number): Promise<boolean> {
   const snapshot = await getMostRecentForegroundUsage();
   if (!snapshot || !snapshot.lastTimeUsed) return false;
 
   const myPackage = 'com.homealone';
 
-  if(snapshot.packageName === myPackage){
-      return false
+  if (snapshot.packageName === myPackage) {
+    return false;
   }
 
   const now = Date.now();

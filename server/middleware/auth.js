@@ -43,7 +43,7 @@ function createAuthMiddleware({ allowExpired = false } = {}) {
       }
 
       const user = await User.findById(decoded.id)
-        .select('authTokenVersion loggedOutAt authSessionExpiresAt')
+        .select('authTokenVersion loggedOutAt authSessionExpiresAt lastConnectionAt')
         .exec();
 
       if (!user) {
@@ -68,6 +68,27 @@ function createAuthMiddleware({ allowExpired = false } = {}) {
         decoded,
         tokenExpired,
       };
+
+      if (!allowExpired && !tokenExpired) {
+        const now = new Date();
+        const heartbeatCutoff = new Date(now.getTime() - 5 * 60 * 1000);
+        if (!user.lastConnectionAt || user.lastConnectionAt <= heartbeatCutoff) {
+          try {
+            await User.updateOne(
+              {
+                _id: user._id,
+                $or: [
+                  { lastConnectionAt: null },
+                  { lastConnectionAt: { $lte: heartbeatCutoff } },
+                ],
+              },
+              { $set: { lastConnectionAt: now } },
+            ).exec();
+          } catch (error) {
+            console.warn('[authMiddleware] Failed to record user connection', error.message);
+          }
+        }
+      }
 
       return next();
     } catch (error) {

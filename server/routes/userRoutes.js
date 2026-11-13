@@ -19,6 +19,9 @@ router.post('/referral/apply', userController.applyReferralCode);
 // Update user profile
 router.put('/profile', userController.updateProfile);
 
+// Save first-run setup progress for new accounts.
+router.put('/onboarding', userController.updateOnboarding);
+
 // Register/update device FCM token
 router.put('/device-token', userController.updateDeviceToken);
 
