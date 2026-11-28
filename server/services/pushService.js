@@ -33,7 +33,11 @@ async function sendCheckInNotification(user, session) {
 
   const url = `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`;
   const nowMs = Date.now();
-  const deadlineMs = session?.responseDeadline ? new Date(session.responseDeadline).getTime() : nowMs + 2 * 60 * 1000;
+  const deadlineMs = session?.escalationDeadline
+    ? new Date(session.escalationDeadline).getTime()
+    : session?.responseDeadline
+      ? new Date(session.responseDeadline).getTime()
+      : nowMs + 2 * 60 * 1000;
   const secondsUntilDeadline = Math.max(1, Math.round((deadlineMs - nowMs) / 1000));
   // Keep message alive long enough to survive short doze delays.
   const ttlSeconds = Math.max(120, Math.min(secondsUntilDeadline + 120, 1800));
@@ -43,7 +47,9 @@ async function sendCheckInNotification(user, session) {
     Math.min(
       Number.isFinite(configuredAlarmRingSeconds)
         ? configuredAlarmRingSeconds
-        : secondsUntilDeadline,
+        : session?.responseDurationMs
+          ? Math.ceil(Number(session.responseDurationMs) / 1000)
+          : secondsUntilDeadline,
       120,
     ),
   );
@@ -66,10 +72,16 @@ async function sendCheckInNotification(user, session) {
       data: {
         type: 'checkin',
         sessionId: session._id.toString(),
+        ...(session.createdAt
+          ? { sessionCreatedAt: new Date(session.createdAt).toISOString() }
+          : {}),
         alertMode: 'full_screen',
         title: 'HomeAlone check-in',
         body: 'Are you okay? Tap to respond now.',
         alarmRingSeconds: String(alarmRingSeconds),
+        ...(user.nextCheckInAt
+          ? { nextCheckInAt: new Date(user.nextCheckInAt).toISOString() }
+          : {}),
       },
       android: {
         priority: 'HIGH',

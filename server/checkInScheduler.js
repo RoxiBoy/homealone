@@ -12,6 +12,7 @@ const { isMonitoringSessionActive } = require('./services/authSessionService');
 const { sendStaleConnectionAlerts } = require('./services/connectivityAlertService');
 const { reconcileResolvedCheckIns } = require('./services/checkInReconciliationService');
 const { GRACE_PERIOD_MS } = require('./config/constants');
+const { buildPromptDeadlines } = require('./services/promptWindowService');
 
 const SCHEDULER_INTERVAL_MS = 5000; // run every 5 seconds
 const CONNECTIVITY_ALERT_CHECK_INTERVAL_MS = 5 * 60 * 1000;
@@ -175,7 +176,12 @@ async function schedulerTick() {
     const graceCutoff = new Date(now.getTime() - GRACE_PERIOD_MS);
     const overdueSessions = await CheckInSession.find({
       status: 'pending',
-      responseDeadline: { $lte: graceCutoff },
+      $or: [
+        { escalationDeadline: { $lte: now } },
+        // Legacy sessions created before prompt acknowledgements retain the
+        // old responseDeadline + GRACE_PERIOD_MS behavior.
+        { escalationDeadline: null, responseDeadline: { $lte: graceCutoff } },
+      ],
     }).exec();
 
     for (const session of overdueSessions) {
@@ -397,7 +403,7 @@ async function schedulerTick() {
           continue;
         }
 
-        const responseDeadline = new Date(nowInner.getTime() + countdownMinutes * 60 * 1000);
+        const { responseDeadline, escalationDeadline } = buildPromptDeadlines(nowInner, countdownMinutes);
 
         // Atomically claim the user slot to prevent duplicate sessions from concurrent
         // scheduler ticks, respondOk, or activity-reset operations.
@@ -430,6 +436,9 @@ async function schedulerTick() {
           user: user._id,
           status: 'pending',
           responseDeadline,
+          responseDurationMs: countdownMinutes * 60 * 1000,
+          promptedAt: null,
+          escalationDeadline,
         });
 
         console.log(
@@ -442,7 +451,7 @@ async function schedulerTick() {
         );
 
         // Fire a push notification so the device is alerted even if app is closed
-        await sendCheckInNotification(user, session);
+        await sendCheckInNotification(claimed, session);
       } catch (err) {
         console.error('[CheckInScheduler] Error handling user', user._id.toString(), err);
       }

@@ -12,6 +12,9 @@ router.post('/start', checkInSessionController.startSession);
 // Get latest active session (pending or emergency)
 router.get('/active', checkInSessionController.getActiveSession);
 
+// Additive delivery acknowledgement; older clients simply never call it.
+router.post('/:id/prompted', checkInSessionController.acknowledgePrompt);
+
 // Respond: user is OK
 router.post('/:id/ok', checkInSessionController.respondOk);
 

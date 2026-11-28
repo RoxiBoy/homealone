@@ -3,6 +3,8 @@ import notifee, { AndroidImportance, EventType } from '@notifee/react-native';
 import { Platform } from 'react-native';
 import { apiFetch } from '../config/api';
 import { emitCheckInPush } from './checkInEvents';
+import { acknowledgeCheckInPrompt } from './checkInPrompt';
+import { scheduleNextCheckInProbe } from './activityResetWorker';
 import { markCheckInAlertShown } from './checkInActivityGuard';
 import {
   CHECKIN_NOTIFICATION_ID,
@@ -132,9 +134,12 @@ export function setupNotificationOpenHandlers() {
   }
   handlersBound = true;
 
-  const maybeEmitCheckInOpen = (remoteMessage: any, source: string) => {
+  const maybeEmitCheckInOpen = async (remoteMessage: any, source: string) => {
     const type = remoteMessage?.data?.type;
     if (type === 'checkin') {
+      if (Object.prototype.hasOwnProperty.call(remoteMessage.data || {}, 'nextCheckInAt')) {
+        await scheduleNextCheckInProbe(remoteMessage.data?.nextCheckInAt || null);
+      }
       console.log(`[push] Check-in notification opened app (${source})`, remoteMessage.data);
       markCheckInAlertShown();
       emitCheckInPush();
@@ -142,7 +147,7 @@ export function setupNotificationOpenHandlers() {
   };
 
   // When app is opened from a quit state via notification
-  m.getInitialNotification().then(remoteMessage => {
+  m.getInitialNotification().then(async remoteMessage => {
     if (remoteMessage) {
       console.log('[push] App opened from quit state by notification', remoteMessage.data);
       maybeEmitCheckInOpen(remoteMessage, 'quit');
@@ -150,7 +155,7 @@ export function setupNotificationOpenHandlers() {
   });
 
   // When app is in background and user taps notification
-  m.onNotificationOpenedApp(remoteMessage => {
+  m.onNotificationOpenedApp(async remoteMessage => {
     console.log('[push] Notification opened app from background', remoteMessage.data);
     maybeEmitCheckInOpen(remoteMessage, 'background');
   });
@@ -173,6 +178,13 @@ export function setupNotificationOpenHandlers() {
       markCheckInAlertShown();
       // Foreground does not auto-show FCM notifications on Android; show explicit full-screen alert.
       await showFullScreenCheckInAlert(sessionId, { alarmRingMs });
+      if (sessionId && currentAuthToken) {
+        try {
+          await acknowledgeCheckInPrompt(sessionId, currentAuthToken);
+        } catch (error: any) {
+          console.log('[push] Prompt delivery acknowledgement failed', error?.message || error);
+        }
+      }
       // Notify CheckInContext so it can fetch the active session and show the in-app
       // "Are you okay?" modal.
       emitCheckInPush();

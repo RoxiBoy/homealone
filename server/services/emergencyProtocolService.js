@@ -12,6 +12,7 @@ const {
 const { isMonitoringSessionActive } = require('./authSessionService');
 const { getEffectiveDndState } = require('./sleepWindowService');
 const { armCheckInWindowRespectingSleep } = require('./checkInWindowService');
+const { GRACE_PERIOD_MS } = require('../config/constants');
 async function initiateEmergencyProtocol({
   sessionId,
   userId,
@@ -27,7 +28,15 @@ async function initiateEmergencyProtocol({
   };
 
   if (!ignoreDeadline) {
-    transitionQuery.responseDeadline = { $lte: now };
+    transitionQuery.$or = [
+      { escalationDeadline: { $lte: now } },
+      // Backward compatibility for pending sessions created before the
+      // escalationDeadline field was introduced.
+      {
+        escalationDeadline: null,
+        responseDeadline: { $lte: new Date(now.getTime() - GRACE_PERIOD_MS) },
+      },
+    ];
   }
 
   const session = await CheckInSession.findOneAndUpdate(

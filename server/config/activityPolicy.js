@@ -4,7 +4,6 @@
 // real devices. Keep them named so the rules stay auditable.
 
 const DEFAULT_FUTURE_SKEW_MS = 60 * 1000; // 60 seconds
-const DEFAULT_PENDING_LOOKBACK_MS = 15 * 60 * 1000; // 15 minutes
 
 function readPositiveNumber(envName, fallback) {
   const raw = Number(process.env[envName]);
@@ -12,10 +11,6 @@ function readPositiveNumber(envName, fallback) {
 }
 
 const FUTURE_SKEW_MS = readPositiveNumber('ACTIVITY_FUTURE_SKEW_MS', DEFAULT_FUTURE_SKEW_MS);
-const PENDING_LOOKBACK_MS = readPositiveNumber(
-  'ACTIVITY_PENDING_LOOKBACK_MS',
-  DEFAULT_PENDING_LOOKBACK_MS,
-);
 
 // Evidence types that are strong enough to close a pending check-in.
 // `app_foreground` is only "the app is open", which an alarm can cause by
@@ -43,6 +38,7 @@ const DECISIONS = Object.freeze({
   INVALID_TIMESTAMP: 'invalid_timestamp',
   ALREADY_ESCALATED: 'already_escalated',
   PENDING_CHECKIN_ACTIVE: 'pending_checkin_active',
+  ACTIVITY_AFTER_CHECKIN_STARTED: 'activity-after-checkin-started',
   DND: 'dnd',
   SUBSCRIPTION_REQUIRED: 'subscription_required',
   USER_IN_EMERGENCY: 'user_in_emergency',
@@ -83,10 +79,8 @@ function normalizeSource(rawSource, { forceActive = false, hasTimestamp = false 
 module.exports = {
   DECISIONS,
   DEFAULT_FUTURE_SKEW_MS,
-  DEFAULT_PENDING_LOOKBACK_MS,
   EVENT_SOURCES,
   FUTURE_SKEW_MS,
-  PENDING_LOOKBACK_MS,
   PENDING_RESOLUTION_SOURCES,
   isPendingResolutionSource,
   normalizeSource,

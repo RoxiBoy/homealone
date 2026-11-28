@@ -2,6 +2,8 @@ package com.homealone;
 
 import android.Manifest;
 import android.app.AppOpsManager;
+import android.app.AlarmManager;
+import android.app.NotificationManager;
 import android.app.usage.UsageEvents;
 import android.app.usage.UsageStats;
 import android.app.usage.UsageStatsManager;
@@ -98,6 +100,62 @@ public class UsageModule extends ReactContextBaseJavaModule {
   }
 
   @ReactMethod
+  public void canScheduleExactAlarms(Promise promise) {
+    try {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+        promise.resolve(true);
+        return;
+      }
+      AlarmManager alarmManager = (AlarmManager)
+        getReactApplicationContext().getSystemService(Context.ALARM_SERVICE);
+      promise.resolve(alarmManager != null && alarmManager.canScheduleExactAlarms());
+    } catch (Exception e) {
+      promise.reject("EXACT_ALARM_CHECK_FAILED", e);
+    }
+  }
+
+  @ReactMethod
+  public void openExactAlarmSettings() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
+    try {
+      Intent intent = new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM);
+      intent.setData(android.net.Uri.parse("package:" + getReactApplicationContext().getPackageName()));
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      getReactApplicationContext().startActivity(intent);
+    } catch (Exception e) {
+      Log.e(TAG, "Failed to open exact-alarm settings", e);
+    }
+  }
+
+  @ReactMethod
+  public void canUseFullScreenIntent(Promise promise) {
+    try {
+      if (Build.VERSION.SDK_INT < 34) {
+        promise.resolve(true);
+        return;
+      }
+      NotificationManager notificationManager = (NotificationManager)
+        getReactApplicationContext().getSystemService(Context.NOTIFICATION_SERVICE);
+      promise.resolve(notificationManager != null && notificationManager.canUseFullScreenIntent());
+    } catch (Exception e) {
+      promise.reject("FULL_SCREEN_INTENT_CHECK_FAILED", e);
+    }
+  }
+
+  @ReactMethod
+  public void openFullScreenIntentSettings() {
+    if (Build.VERSION.SDK_INT < 34) return;
+    try {
+      Intent intent = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT);
+      intent.setData(android.net.Uri.parse("package:" + getReactApplicationContext().getPackageName()));
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      getReactApplicationContext().startActivity(intent);
+    } catch (Exception e) {
+      Log.e(TAG, "Failed to open full-screen intent settings", e);
+    }
+  }
+
+  @ReactMethod
   public void getMostRecentForegroundUsage(Promise promise) {
     try {
       if (!hasUsageStatsPermission()) {
@@ -161,13 +219,7 @@ public class UsageModule extends ReactContextBaseJavaModule {
       map.putDouble("totalTimeInForeground", (double) totalTimeInForeground);
       map.putString("packageName", packageName == null ? "" : packageName);
       map.putBoolean("hasUsageAccess", true);
-      Log.d(
-        TAG,
-        "getMostRecentForegroundUsage -> package="
-          + (packageName == null ? "" : packageName)
-          + " lastTimeUsed="
-          + lastTimeUsed
-      );
+      Log.d(TAG, "getMostRecentForegroundUsage -> timestamp=" + lastTimeUsed);
       promise.resolve(map);
     } catch (Exception e) {
       Log.e(TAG, "getMostRecentForegroundUsage failed", e);
@@ -216,15 +268,7 @@ public class UsageModule extends ReactContextBaseJavaModule {
       map.putString("packageName", packageName == null ? "" : packageName);
       map.putDouble("lastTimeUsed", (double) lastTimeUsed);
       map.putDouble("totalTimeInForeground", (double) totalTimeInForeground);
-      Log.d(
-        TAG,
-        "getForegroundUsageWithTime -> package="
-          + (packageName == null ? "" : packageName)
-          + " lastTimeUsed="
-          + lastTimeUsed
-          + " totalTimeInForeground="
-          + totalTimeInForeground
-      );
+      Log.d(TAG, "getForegroundUsageWithTime -> timestamp=" + lastTimeUsed);
       promise.resolve(map);
     } catch (Exception e) {
       Log.e(TAG, "getForegroundUsageWithTime failed", e);
@@ -314,6 +358,71 @@ public class UsageModule extends ReactContextBaseJavaModule {
     } catch (Exception e) {
       Log.e(TAG, "getRecentForegroundUsage failed", e);
       promise.reject("USAGE_QUERY_FAILED", e);
+    }
+  }
+
+  /** Return only coarse, timestamped interaction evidence. Package names stay on-device. */
+  @ReactMethod
+  public void getRecentActivityEvents(double startAtMs, double endAtMs, Promise promise) {
+    try {
+      if (!hasUsageStatsPermission()) {
+        promise.reject("USAGE_ACCESS_NOT_GRANTED", "Usage access permission is not granted");
+        return;
+      }
+      long endAt = (long) endAtMs;
+      long startAt = Math.max(0L, Math.min((long) startAtMs, endAt));
+      UsageStatsManager manager = (UsageStatsManager)
+        getReactApplicationContext().getSystemService(Context.USAGE_STATS_SERVICE);
+      if (manager == null) {
+        promise.reject("USAGE_STATS_UNAVAILABLE", "UsageStatsManager unavailable");
+        return;
+      }
+
+      UsageEvents events = manager.queryEvents(startAt, endAt);
+      UsageEvents.Event event = new UsageEvents.Event();
+      WritableArray result = Arguments.createArray();
+      Map<String, Boolean> seen = new HashMap<>();
+      while (events != null && events.hasNextEvent()) {
+        events.getNextEvent(event);
+        int type = event.getEventType();
+        String source = null;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+          && type == UsageEvents.Event.KEYGUARD_HIDDEN) {
+          source = "device_unlock";
+        } else {
+          String packageName = event.getPackageName() == null ? "" : event.getPackageName().toLowerCase();
+          if (packageName.isEmpty()
+            || packageName.equals("com.homealone")
+            || packageName.contains("launcher")
+            || packageName.contains("systemui")
+            || packageName.contains("keyguard")
+            || packageName.contains("permissioncontroller")) {
+            continue;
+          }
+          if ((Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+            && type == UsageEvents.Event.USER_INTERACTION)
+          || type == UsageEvents.Event.MOVE_TO_FOREGROUND
+          || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+            && type == UsageEvents.Event.ACTIVITY_RESUMED)) {
+            source = "app_interaction";
+          }
+        }
+
+        if (source != null) {
+          long eventAt = event.getTimeStamp();
+          String key = source + ":" + eventAt;
+          if (seen.put(key, true) == null) {
+            WritableMap item = Arguments.createMap();
+            item.putDouble("activityAt", (double) eventAt);
+            item.putString("source", source);
+            result.pushMap(item);
+          }
+        }
+      }
+      promise.resolve(result);
+    } catch (Exception e) {
+      Log.e(TAG, "getRecentActivityEvents failed", e);
+      promise.reject("USAGE_EVENTS_QUERY_FAILED", e);
     }
   }
 

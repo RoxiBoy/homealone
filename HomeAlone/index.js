@@ -12,8 +12,11 @@ import { name as appName } from './app.json';
 import {
   CHECKIN_NOTIFICATION_ID,
   showFullScreenCheckInAlert,
+  clearFullScreenCheckInAlert,
 } from './src/services/fullScreenCheckIn';
-import { activityResetHeadlessTask } from './src/services/activityResetWorker';
+import { activityResetHeadlessTask, runAlarmInCallCheck } from './src/services/activityResetWorker';
+import { acknowledgeCheckInPrompt } from './src/services/checkInPrompt';
+import { scheduleNextCheckInProbe } from './src/services/activityResetWorker';
 
 const PENDING_CHECKIN_KEY = '@homealone/pendingCheckin';
 const REMINDER_CHANNEL_ID = 'reminder-alerts';
@@ -57,6 +60,20 @@ messaging().setBackgroundMessageHandler(async remoteMessage => {
     }),
   );
   if (type === 'checkin') {
+    if (typeof remoteMessage?.data?.nextCheckInAt === 'string' && remoteMessage.data.nextCheckInAt) {
+      await scheduleNextCheckInProbe(remoteMessage.data.nextCheckInAt);
+    }
+    // Re-check recent usage in the headless path too, before alarming. This
+    // closes the final probe-to-push blind spot when Android has killed the UI.
+    const activityResult = await runAlarmInCallCheck({
+      sessionStartedAt: remoteMessage?.data?.sessionCreatedAt,
+    });
+    if (activityResult.resetSent) {
+      await clearFullScreenCheckInAlert();
+      await AsyncStorage.removeItem(PENDING_CHECKIN_KEY);
+      console.log('[index][bg-message] recent activity resolved the check-in');
+      return;
+    }
     await AsyncStorage.setItem(
       PENDING_CHECKIN_KEY,
       JSON.stringify({ timestamp: Date.now() }),
@@ -66,6 +83,19 @@ messaging().setBackgroundMessageHandler(async remoteMessage => {
       ? alarmRingSeconds * 1000
       : undefined;
     await showFullScreenCheckInAlert(remoteMessage?.data?.sessionId, { alarmRingMs });
+    if (typeof remoteMessage?.data?.sessionId === 'string') {
+      try {
+        const acknowledgement = await acknowledgeCheckInPrompt(remoteMessage.data.sessionId);
+        if (acknowledgement.state !== 'pending') {
+          await clearFullScreenCheckInAlert();
+          await AsyncStorage.removeItem(PENDING_CHECKIN_KEY);
+          console.log('[index][bg-message] suppressed stale check-in notification');
+          return;
+        }
+      } catch (error) {
+        console.log('[index][bg-message] prompt delivery acknowledgement failed', error?.message || error);
+      }
+    }
     console.log('[index][bg-message] local full-screen check-in alert displayed');
     return;
   }

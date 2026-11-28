@@ -22,7 +22,7 @@ const {
   clearCheckInSchedule,
   hasActiveSubscription,
 } = require('../services/subscriptionAccessService');
-const { normalizeSource } = require('../config/activityPolicy');
+const { DECISIONS, normalizeSource } = require('../config/activityPolicy');
 const {
   evaluateActivityEvent,
   normalizeActivityTimestamp,
@@ -407,8 +407,16 @@ function buildActivityResetResponse({
     requestId,
     eventId: eventId || null,
     serverTime: serverTime.toISOString(),
-    nextCheckInAt: user?.nextCheckInAt || null,
-    hardDeadlineAt: user?.checkInHardDeadlineAt || null,
+    // Only mirror a schedule we actually read from the database. Early
+    // validation failures have no user snapshot; sending null there would make
+    // the client cancel its silent probe even though the server schedule is
+    // still intact.
+    ...(user
+      ? {
+          nextCheckInAt: user.nextCheckInAt || null,
+          hardDeadlineAt: user.checkInHardDeadlineAt || null,
+        }
+      : {}),
     reconcile: reconcile === true,
     session,
   };
@@ -658,6 +666,7 @@ exports.resetCheckInWindow = async (req, res) => {
         stale: 'stale-activity',
         duplicate: 'duplicate-activity',
         out_of_order: 'out-of-order-activity',
+        [DECISIONS.ACTIVITY_AFTER_CHECKIN_STARTED]: DECISIONS.ACTIVITY_AFTER_CHECKIN_STARTED,
         pending_checkin_active: 'pending-checkin-active',
         invalid_timestamp: 'invalid-timestamp',
       };

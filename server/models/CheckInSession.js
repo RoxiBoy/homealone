@@ -32,6 +32,20 @@ const checkInSessionSchema = new mongoose.Schema(
       type: Date,
       required: true,
     },
+    responseDurationMs: {
+      type: Number,
+      default: null,
+    },
+    // Additive prompt-delivery window fields. Old sessions remain valid and
+    // use the legacy responseDeadline fallback until they finish.
+    promptedAt: {
+      type: Date,
+      default: null,
+    },
+    escalationDeadline: {
+      type: Date,
+      default: null,
+    },
     resolvedAt: {
       type: Date,
     },

@@ -3,6 +3,7 @@ import notifee, {
   AndroidCategory,
   AndroidImportance,
   AndroidVisibility,
+  TriggerType,
 } from '@notifee/react-native';
 import { markCheckInAlertShown } from './checkInActivityGuard';
 
@@ -109,6 +110,29 @@ async function keepCheckInNotificationVisible(sessionId?: string): Promise<void>
   });
 }
 
+async function scheduleAlarmDowngrade(sessionId: string | undefined, alarmRingMs: number): Promise<void> {
+  if (Platform.OS !== 'android') return;
+  await notifee.cancelTriggerNotification(CHECKIN_NOTIFICATION_ID).catch(() => {});
+  await notifee.createTriggerNotification(
+    {
+      id: CHECKIN_NOTIFICATION_ID,
+      title: 'HomeAlone check-in',
+      body: 'Are you okay? Tap to respond now.',
+      data: { type: 'checkin', sessionId: sessionId || '' },
+      android: {
+        channelId: await ensureSilentCheckInChannel(),
+        importance: AndroidImportance.LOW,
+        visibility: AndroidVisibility.PUBLIC,
+        pressAction: { id: 'default', launchActivity: 'default' },
+        autoCancel: false,
+        ongoing: true,
+        smallIcon: 'ic_launcher',
+      },
+    },
+    { type: TriggerType.TIMESTAMP, timestamp: Date.now() + alarmRingMs },
+  );
+}
+
 export async function showFullScreenCheckInAlert(
   sessionId?: string,
   options?: { alarmRingMs?: number },
@@ -122,6 +146,7 @@ export async function showFullScreenCheckInAlert(
   const channelId = await ensureCheckInChannel();
   const alarmRingMs = normalizeAlarmRingMs(options?.alarmRingMs);
   clearAlarmStopTimer();
+  await notifee.cancelTriggerNotification(CHECKIN_NOTIFICATION_ID).catch(() => {});
 
   await notifee.displayNotification({
     id: CHECKIN_NOTIFICATION_ID,
@@ -155,10 +180,16 @@ export async function showFullScreenCheckInAlert(
     },
   });
 
-  alarmStopTimer = setTimeout(() => {
-    alarmStopTimer = null;
-    keepCheckInNotificationVisible(sessionId).catch(() => {});
-  }, alarmRingMs);
+  try {
+    // WorkManager delivers the silent downgrade even if React Native is killed.
+    await scheduleAlarmDowngrade(sessionId, alarmRingMs);
+  } catch (error) {
+    console.log('[fullScreenCheckIn] native alarm downgrade scheduling failed; using JS fallback', error);
+    alarmStopTimer = setTimeout(() => {
+      alarmStopTimer = null;
+      keepCheckInNotificationVisible(sessionId).catch(() => {});
+    }, alarmRingMs);
+  }
 }
 
 export async function clearFullScreenCheckInAlert(): Promise<void> {
@@ -169,6 +200,7 @@ export async function clearFullScreenCheckInAlert(): Promise<void> {
   }
 
   try {
+    await notifee.cancelTriggerNotification(CHECKIN_NOTIFICATION_ID);
     await notifee.cancelNotification(CHECKIN_NOTIFICATION_ID);
   } catch {
     // no-op

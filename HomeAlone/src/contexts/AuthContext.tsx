@@ -12,8 +12,10 @@ import { apiFetch, setOnAuthFailure } from '../config/api';
 import { initPush, InitPushResult, setupNotificationOpenHandlers } from '../services/push';
 import {
   configureActivityResetWorker,
+  clearCheckInProbe,
   ensureUsageAccessOrPrompt,
   runActivityResetCheck,
+  scheduleNextCheckInProbe,
 } from '../services/activityResetWorker';
 import { clearFullScreenCheckInAlert } from '../services/fullScreenCheckIn';
 import { shouldSuppressForegroundActivity } from '../services/checkInActivityGuard';
@@ -29,6 +31,7 @@ export type AuthUser = {
   age?: number;
   checkInIntervalHours?: number;
   emergencyCountdownMinutes?: number;
+  nextCheckInAt?: string | null;
   dnd: boolean;
   sleepTimerEnabled?: boolean;
   sleepStartHour?: number;
@@ -191,6 +194,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setNotificationsEnabled(null);
     lastReportedActiveRef.current = null;
     await clearFullScreenCheckInAlert();
+    await clearCheckInProbe();
 
     await Promise.all([
       AsyncStorage.removeItem(AUTH_TOKEN_KEY),
@@ -332,6 +336,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           forceActive: !shouldSuppressForegroundActivity(),
           trigger: 'auth-foreground-tick',
         });
+        if (Object.prototype.hasOwnProperty.call(result, 'nextCheckInAt')) {
+          updateUser({ nextCheckInAt: result.nextCheckInAt || null });
+        }
         console.log(
           `[AuthContext][activity][${tickId}] tick result`,
           JSON.stringify(result),
@@ -395,6 +402,35 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       sub.remove();
     };
   }, [token, user?.checkInIntervalHours, updateUser]);
+
+  // Mirror the server-owned nextCheckInAt locally. This alarm is silent and
+  // only probes activity; the existing server scheduler remains the ring path.
+  useEffect(() => {
+    if (!token) {
+      clearCheckInProbe();
+      return;
+    }
+    let cancelled = false;
+    configureActivityResetWorker()
+      .then(() => {
+        if (!cancelled) return scheduleNextCheckInProbe(user?.nextCheckInAt || null);
+        return undefined;
+      })
+      .catch(error => console.log('[AuthContext] Check-in probe setup failed', error));
+    // Reconcile after returning from Android settings (permissions may have
+    // changed) and after process/device restarts. Re-scheduling is idempotent.
+    const appStateSub = AppState.addEventListener('change', state => {
+      if (state === 'active') {
+        configureActivityResetWorker()
+          .then(() => scheduleNextCheckInProbe(user?.nextCheckInAt || null))
+          .catch(error => console.log('[AuthContext] Check-in probe reconcile failed', error));
+      }
+    });
+    return () => {
+      cancelled = true;
+      appStateSub.remove();
+    };
+  }, [token, user?.nextCheckInAt]);
 
   const value: AuthContextValue = {
     user,

@@ -5,6 +5,7 @@ import { View, Text, Button, YStack, XStack } from 'tamagui';
 import { useAuth } from './AuthContext';
 import { apiFetch, ApiError } from '../config/api';
 import { onCheckInPush } from '../services/checkInEvents';
+import { acknowledgeCheckInPrompt } from '../services/checkInPrompt';
 import { runAlarmInCallCheck } from '../services/activityResetWorker';
 import {
   markCheckInAlertShown,
@@ -20,7 +21,10 @@ const PENDING_SESSION_POLL_MS = 10_000;
 export type CheckInSession = {
   _id: string;
   status: 'pending' | 'ok' | 'emergency' | 'expired';
+  createdAt?: string;
   responseDeadline: string; // ISO string
+  promptedAt?: string | null;
+  escalationDeadline?: string | null;
 };
 
 type CheckInResolution = {
@@ -37,6 +41,7 @@ type ActiveCheckInResponse = {
   session: CheckInSession | null;
   resolution?: CheckInResolution | null;
   serverTime?: string;
+  nextCheckInAt?: string | null;
 };
 
 type Friend = {
@@ -71,7 +76,7 @@ function isAbortOrNetworkError(error: unknown): boolean {
 }
 
 export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { token, user } = useAuth();
+  const { token, user, updateUser } = useAuth();
   const [activeSession, setActiveSession] = useState<CheckInSession | null>(null);
   const [countdownSeconds, setCountdownSeconds] = useState<number | null>(null);
   const [showEmergencyNotice, setShowEmergencyNotice] = useState(false);
@@ -80,12 +85,15 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [friends, setFriends] = useState<Friend[]>([]);
   const [activityNotice, setActivityNotice] = useState<string | null>(null);
   const [respondError, setRespondError] = useState<string | null>(null);
+  const [promptAckRetryVersion, setPromptAckRetryVersion] = useState(0);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const activeSessionRef = useRef<CheckInSession | null>(null);
   const tokenRef = useRef<string | null>(null);
   const countdownSecondsRef = useRef<number | null>(null);
   const countdownSessionIdRef = useRef<string | null>(null);
   const alarmCheckSessionIdsRef = useRef<Set<string>>(new Set());
+  const promptAckSessionIdsRef = useRef<Set<string>>(new Set());
+  const promptAckRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastResolvedNoticeSessionIdRef = useRef<string | null>(null);
 
   const notificationsSilenced = user?.effectiveDnd ?? user?.dnd ?? false;
@@ -181,6 +189,13 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
           token: currentToken,
         });
 
+        if (
+          Object.prototype.hasOwnProperty.call(response, 'nextCheckInAt') &&
+          user?.nextCheckInAt !== (response.nextCheckInAt || null)
+        ) {
+          updateUser({ nextCheckInAt: response.nextCheckInAt || null });
+        }
+
         console.log('[CheckInContext] Server response:', JSON.stringify(response, null, 2));
         const state = deriveCheckInState(response);
 
@@ -198,17 +213,28 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
 
         if (state === 'pending') {
-          // The server has not escalated yet. Keep the prompt visible, but do
-          // not claim that contacts were notified.
-          if (response.session) {
-            activeSessionRef.current = response.session;
-            setActiveSession(response.session);
+          const pending = response.session;
+          if (pending) {
+            activeSessionRef.current = pending;
+            setActiveSession(pending);
           }
-          clearFullScreenCheckInAlert();
-          setShowEmergencyNotice(true);
-          setEmergencyNoticeUnconfirmed(true);
-          setCountdownSeconds(null);
+          // The local response timer can expire before the server's grace
+          // cutoff. Keep the prompt visible until the authoritative deadline.
+          const serverNow = response.serverTime ? new Date(response.serverTime).getTime() : Date.now();
+          const deadline = pending?.promptedAt
+            ? pending.responseDeadline
+            : pending?.escalationDeadline || pending?.responseDeadline;
+          const remaining = deadline
+            ? Math.max(0, Math.ceil((new Date(deadline).getTime() - serverNow) / 1000))
+            : 1;
+          setShowEmergencyNotice(false);
+          setEmergencyNoticeUnconfirmed(false);
           clearTimer();
+          countdownSessionIdRef.current = pending?._id || currentSession._id;
+          setCountdownSeconds(Math.max(1, remaining));
+          intervalRef.current = setInterval(() => {
+            setCountdownSeconds(prev => (prev === null || prev <= 0 ? prev : prev - 1));
+          }, 1000);
           return;
         }
 
@@ -227,7 +253,7 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
         clearTimer();
       }
     },
-    [clearTimer, handleResolved],
+    [clearTimer, handleResolved, updateUser, user?.nextCheckInAt],
   );
 
   const maybeRunAlarmInCallCheck = useCallback((session: CheckInSession) => {
@@ -237,8 +263,11 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
     alarmCheckSessionIdsRef.current.add(session._id);
     console.log('[CheckInContext] Running alarm-time in-call check for session', session._id);
 
-    runAlarmInCallCheck({ tokenOverride: tokenRef.current || undefined }).catch(error => {
-      console.log('[CheckInContext] Alarm-time in-call check failed', error);
+    runAlarmInCallCheck({
+      tokenOverride: tokenRef.current || undefined,
+      sessionStartedAt: session.createdAt,
+    }).catch(error => {
+      console.log('[CheckInContext] Alarm-time activity check failed', error);
     });
   }, []);
 
@@ -252,6 +281,13 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
         method: 'GET',
         token,
       });
+
+      if (
+        Object.prototype.hasOwnProperty.call(data, 'nextCheckInAt') &&
+        user?.nextCheckInAt !== (data.nextCheckInAt || null)
+      ) {
+        updateUser({ nextCheckInAt: data.nextCheckInAt || null });
+      }
 
       const state = deriveCheckInState(data);
 
@@ -285,8 +321,16 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
         markCheckInAlertShown();
         maybeRunAlarmInCallCheck(session);
 
+        if (!session.promptedAt) {
+          // The server starts the countdown when the client acknowledges that
+          // it posted the prompt, not when the scheduler created the session.
+          clearTimer();
+          setCountdownSeconds(null);
+          return;
+        }
+
         const deadline = new Date(session.responseDeadline).getTime();
-        const now = Date.now();
+        const now = data.serverTime ? new Date(data.serverTime).getTime() : Date.now();
         const remainingMs = deadline - now;
         const remaining = Math.max(0, Math.ceil(remainingMs / 1000));
 
@@ -332,7 +376,89 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
     } catch (e) {
       console.log('[CheckInContext] Error fetching active session', e);
     }
-  }, [token, handleResolved, handleTimerExpired, maybeRunAlarmInCallCheck, clearTimer]);
+  }, [token, handleResolved, handleTimerExpired, maybeRunAlarmInCallCheck, clearTimer, updateUser, user?.nextCheckInAt]);
+
+  // A pending prompt can be surfaced by an FCM notification or by the app's
+  // active-session fetch. Acknowledge once per session; the endpoint is also
+  // safe to call from the background push handler.
+  useEffect(() => {
+    if (
+      !token ||
+      activeSession?.status !== 'pending' ||
+      activeSession.promptedAt ||
+      notificationsSilenced ||
+      showFriendsModal ||
+      AppState.currentState !== 'active'
+    ) return;
+    const sessionId = activeSession._id;
+    if (promptAckSessionIdsRef.current.has(sessionId)) return;
+    promptAckSessionIdsRef.current.add(sessionId);
+
+    acknowledgeCheckInPrompt(sessionId, token)
+      .then(response => {
+        if (response.state !== 'pending' || !response.session) {
+          fetchActiveSession();
+          return;
+        }
+        if (activeSessionRef.current?._id !== sessionId) return;
+
+        const acknowledged = response.session;
+        activeSessionRef.current = acknowledged;
+        setActiveSession(acknowledged);
+        setShowEmergencyNotice(false);
+        setEmergencyNoticeUnconfirmed(false);
+        if (promptAckRetryTimerRef.current) {
+          clearTimeout(promptAckRetryTimerRef.current);
+          promptAckRetryTimerRef.current = null;
+        }
+        const serverNow = response.serverTime ? new Date(response.serverTime).getTime() : Date.now();
+        const remaining = Math.max(
+          0,
+          Math.ceil((new Date(acknowledged.responseDeadline).getTime() - serverNow) / 1000),
+        );
+        clearTimer();
+        countdownSessionIdRef.current = sessionId;
+        setCountdownSeconds(remaining);
+        if (remaining > 0) {
+          intervalRef.current = setInterval(() => {
+            setCountdownSeconds(prev => (prev === null || prev <= 0 ? prev : prev - 1));
+          }, 1000);
+        }
+      })
+      .catch((error: ApiError) => {
+        console.log('[CheckInContext] Prompt delivery acknowledgement failed', error?.message || error);
+        // Old servers ignore this additive endpoint. If ack did not reach the
+        // server, the grace cutoff remains the authoritative deadline.
+        const current = activeSessionRef.current;
+        if (current?._id !== sessionId) return;
+        const deadline = current.promptedAt
+          ? current.responseDeadline
+          : current.escalationDeadline || current.responseDeadline;
+        const remaining = Math.max(
+          0,
+          Math.ceil((new Date(deadline).getTime() - Date.now()) / 1000),
+        );
+        clearTimer();
+        setCountdownSeconds(remaining);
+        if (remaining > 0) {
+          countdownSessionIdRef.current = sessionId;
+          intervalRef.current = setInterval(() => {
+            setCountdownSeconds(prev => (prev === null || prev <= 0 ? prev : prev - 1));
+          }, 1000);
+        }
+        if (error?.status !== 404) {
+          const cutoff = current.escalationDeadline ? new Date(current.escalationDeadline).getTime() : Infinity;
+          if (Date.now() < cutoff) {
+            promptAckSessionIdsRef.current.delete(sessionId);
+            if (promptAckRetryTimerRef.current) clearTimeout(promptAckRetryTimerRef.current);
+            promptAckRetryTimerRef.current = setTimeout(() => {
+              promptAckRetryTimerRef.current = null;
+              setPromptAckRetryVersion(version => version + 1);
+            }, 5000);
+          }
+        }
+      });
+  }, [token, activeSession?._id, activeSession?.status, activeSession?.promptedAt, promptAckRetryVersion, fetchActiveSession, clearTimer, notificationsSilenced, showFriendsModal]);
 
   // When the local countdown reaches 0, escalate immediately.
   useEffect(() => {
@@ -385,6 +511,11 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   useEffect(() => {
     if (!token) {
+      if (promptAckRetryTimerRef.current) {
+        clearTimeout(promptAckRetryTimerRef.current);
+        promptAckRetryTimerRef.current = null;
+      }
+      promptAckSessionIdsRef.current.clear();
       clearFullScreenCheckInAlert();
       setActiveSession(null);
       setCountdownSeconds(null);
@@ -451,10 +582,13 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     try {
       console.log('[CheckInContext] Sending OK response for session', activeSession._id);
-      await apiFetch(`/checkins/${activeSession._id}/ok`, {
+      const response = await apiFetch<{ user?: { nextCheckInAt?: string | null } }>(`/checkins/${activeSession._id}/ok`, {
         method: 'POST',
         token,
       });
+      if (response.user && Object.prototype.hasOwnProperty.call(response.user, 'nextCheckInAt')) {
+        updateUser({ nextCheckInAt: response.user.nextCheckInAt || null });
+      }
       console.log('[CheckInContext] OK response acknowledged by server');
       handleResolved(null);
     } catch (e) {
@@ -630,7 +764,7 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
       )}
 
       {/* Full-screen check-in alert */}
-      {showCheckInPrompt && countdownSeconds !== null && (
+      {showCheckInPrompt && (
         <View
           position="absolute"
           top={0}
@@ -662,7 +796,7 @@ export const CheckInProvider: React.FC<{ children: React.ReactNode }> = ({ child
             </Text>
             <>
               <Text fontSize={44} fontWeight="900" textAlign="center" color={colors.secondary.dark}>
-                {countdownSeconds}s
+                {countdownSeconds === null ? 'Checking…' : `${countdownSeconds}s`}
               </Text>
               <Text fontSize={15} color={colors.text.tertiary} textAlign="center" marginTop={-8}>
                 time remaining

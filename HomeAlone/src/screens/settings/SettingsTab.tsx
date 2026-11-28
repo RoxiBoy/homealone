@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Alert, Platform, ScrollView, Share } from 'react-native';
+import { Alert, AppState, Platform, ScrollView, Share } from 'react-native';
 import { Text, Button, YStack, XStack } from 'tamagui';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useAuth } from '../../contexts/AuthContext';
@@ -13,6 +13,12 @@ import {
   hasCallStatePermission,
   requestCallStatePermissionFromSettings,
 } from '../../services/callStatePermission';
+import {
+  canScheduleExactAlarms,
+  canUseFullScreenIntent,
+  openExactAlarmSettings,
+  openFullScreenIntentSettings,
+} from '../../services/usageStats';
 import { colors } from '../../theme/colors';
 
 const ACTIVITY_SETTINGS_KEY = '@homealone/activity-settings';
@@ -171,6 +177,31 @@ const SettingsTab: React.FC<SettingsTabProps> = ({
   const [referralInfo, setReferralInfo] = useState<ReferralInfo | null>(null);
   const [callDetectionEnabled, setCallDetectionEnabled] = useState<boolean | null>(null);
   const [callDetectionBusy, setCallDetectionBusy] = useState(false);
+  const [exactAlarmAllowed, setExactAlarmAllowed] = useState<boolean | null>(null);
+  const [fullScreenIntentAllowed, setFullScreenIntentAllowed] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    let cancelled = false;
+    const refresh = async () => {
+      const [exact, fullScreen] = await Promise.all([
+        canScheduleExactAlarms(),
+        canUseFullScreenIntent(),
+      ]);
+      if (!cancelled) {
+        setExactAlarmAllowed(exact);
+        setFullScreenIntentAllowed(fullScreen);
+      }
+    };
+    refresh();
+    const sub = AppState.addEventListener('change', state => {
+      if (state === 'active') refresh();
+    });
+    return () => {
+      cancelled = true;
+      sub.remove();
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -389,6 +420,7 @@ const SettingsTab: React.FC<SettingsTabProps> = ({
         effectiveDnd: merged.effectiveDnd,
         dndReason: merged.dndReason,
         dndUntil: merged.dndUntil,
+        nextCheckInAt: updatedUser?.nextCheckInAt || null,
       });
       return true;
     } catch (error) {
@@ -498,6 +530,48 @@ const SettingsTab: React.FC<SettingsTabProps> = ({
             </Text>
           </AppCard>
         )}
+
+        {Platform.OS === 'android' ? (
+          <AppCollapsibleSection title="Alarm delivery" subtitle="Check Android access used for timely prompts." defaultOpen={false}>
+            <AppCard>
+              <YStack gap={12}>
+                <YStack>
+                  <Text style={{ fontSize: 15, fontWeight: '700', color: colors.text.primary }}>Full-screen alarm</Text>
+                  <Text style={{ fontSize: 13, color: colors.text.secondary, marginTop: 3 }}>
+                    {fullScreenIntentAllowed === null
+                      ? 'Checking Android access…'
+                      : fullScreenIntentAllowed
+                        ? 'Allowed. Android may still choose how the alert appears.'
+                        : 'Not allowed. HomeAlone will use a heads-up notification when possible.'}
+                  </Text>
+                  {fullScreenIntentAllowed === false ? (
+                    <Button style={{ marginTop: 8 }} onPress={openFullScreenIntentSettings}>
+                      <Text>Open full-screen alert settings</Text>
+                    </Button>
+                  ) : null}
+                </YStack>
+                <YStack>
+                  <Text style={{ fontSize: 15, fontWeight: '700', color: colors.text.primary }}>Precise probe timing</Text>
+                  <Text style={{ fontSize: 13, color: colors.text.secondary, marginTop: 3 }}>
+                    {exactAlarmAllowed === null
+                      ? 'Checking Android access…'
+                      : exactAlarmAllowed
+                        ? 'Allowed. The silent activity probe can run closer to its scheduled time.'
+                        : 'Not allowed. Android may delay the silent probe; the server alarm remains active.'}
+                  </Text>
+                  {exactAlarmAllowed === false ? (
+                    <Button style={{ marginTop: 8 }} onPress={openExactAlarmSettings}>
+                      <Text>Open precise alarm settings</Text>
+                    </Button>
+                  ) : null}
+                </YStack>
+                <Text style={{ fontSize: 12, color: colors.text.tertiary }}>
+                  Battery controls, force-stop, and device-specific Android rules can still delay or stop background probes. The server alarm remains the fallback.
+                </Text>
+              </YStack>
+            </AppCard>
+          </AppCollapsibleSection>
+        ) : null}
 
         {user?.isActive ? (
           <AppCard>

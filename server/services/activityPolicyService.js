@@ -1,5 +1,5 @@
 const {
-  PENDING_LOOKBACK_MS,
+  DECISIONS,
   FUTURE_SKEW_MS,
   isPendingResolutionSource,
 } = require('../config/activityPolicy');
@@ -92,9 +92,10 @@ function normalizeActivityTimestamp(rawActivityAt, now = new Date()) {
  * Decide what an activity event should do. This is pure so it can be unit
  * tested without a database.
  *
- * The 15 minute pending lookback is only used to match a pending session. It
- * is never applied to ordinary postponement, and it never makes an old event
- * count as fresh.
+ * Freshness uses the configured check-in interval for both scheduled
+ * postponement and pending-session resolution. A pending session adds a
+ * strict upper time fence: activity at or after session creation cannot
+ * dismiss the alarm.
  *
  * @returns {{decision: string, activityAt: Date}}
  */
@@ -145,9 +146,10 @@ function evaluateActivityEvent({
       ? new Date(pendingSession.createdAt).getTime()
       : nowMs;
 
-    if (Number.isFinite(pendingCreatedMs) && activityMs < pendingCreatedMs - PENDING_LOOKBACK_MS) {
-      // The event happened too long before this check-in to explain it.
-      return { decision: 'stale', activityAt };
+    if (Number.isFinite(pendingCreatedMs) && activityMs >= pendingCreatedMs) {
+      // Activity after the check-in started can be caused by unlocking the
+      // phone to answer the alarm. It is not evidence that should cancel it.
+      return { decision: DECISIONS.ACTIVITY_AFTER_CHECKIN_STARTED, activityAt };
     }
 
     return { decision: 'resolved_pending_activity', activityAt };

@@ -136,7 +136,33 @@ test('event-backed activity inside the 15 minute lookback resolves a pending ses
   assert.equal(result.decision, 'resolved_pending_activity');
 });
 
-test('activity older than the 15 minute lookback cannot resolve a pending session', () => {
+test('activity after the check-in started cannot dismiss the prompt', () => {
+  const result = evaluateActivityEvent({
+    user: user(),
+    pendingSession: { createdAt: new Date(NOW.getTime() - 60_000) },
+    activityAt: NOW,
+    eventId: 'unlock-after-alarm',
+    source: 'device_unlock',
+    now: NOW,
+    intervalMs: INTERVAL_MS,
+  });
+  assert.equal(result.decision, 'activity-after-checkin-started');
+});
+
+test('activity exactly at check-in start cannot dismiss the prompt', () => {
+  const result = evaluateActivityEvent({
+    user: user(),
+    pendingSession: { createdAt: NOW },
+    activityAt: NOW,
+    eventId: 'unlock-at-alarm',
+    source: 'device_unlock',
+    now: NOW,
+    intervalMs: INTERVAL_MS,
+  });
+  assert.equal(result.decision, 'activity-after-checkin-started');
+});
+
+test('fresh activity older than 15 minutes but before the session can resolve it', () => {
   const result = evaluateActivityEvent({
     user: user(),
     pendingSession: { createdAt: new Date(NOW.getTime() - 10 * 60 * 1000) },
@@ -146,7 +172,7 @@ test('activity older than the 15 minute lookback cannot resolve a pending sessio
     now: NOW,
     intervalMs: INTERVAL_MS,
   });
-  assert.equal(result.decision, 'stale');
+  assert.equal(result.decision, 'resolved_pending_activity');
 });
 
 test('the lookback does not widen ordinary postponement', () => {
